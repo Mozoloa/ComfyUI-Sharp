@@ -1,8 +1,8 @@
 {
   "id": "sharp-basic-workflow",
   "revision": 0,
-  "last_node_id": 4,
-  "last_link_id": 5,
+  "last_node_id": 5,
+  "last_link_id": 10,
   "nodes": [
     {
       "id": 2,
@@ -24,7 +24,7 @@
           "name": "model",
           "type": "SHARP_MODEL",
           "links": [
-            1
+            6
           ]
         }
       ],
@@ -58,7 +58,7 @@
           "name": "IMAGE",
           "type": "IMAGE",
           "links": [
-            2
+            7
           ]
         },
         {
@@ -75,6 +75,65 @@
       "widgets_values": [
         "beach.jpg",
         "image"
+      ]
+    },
+    {
+      "id": 5,
+      "type": "SharpPredict",
+      "pos": [
+        181.546875,
+        -251.55078125
+      ],
+      "size": [
+        298.9009765625,
+        122
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "SHARP_MODEL",
+          "link": 6
+        },
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "ply_path",
+          "type": "STRING",
+          "links": [
+            8
+          ]
+        },
+        {
+          "name": "extrinsics",
+          "type": "EXTRINSICS",
+          "links": [
+            9
+          ]
+        },
+        {
+          "name": "intrinsics",
+          "type": "INTRINSICS",
+          "links": [
+            10
+          ]
+        }
+      ],
+      "properties": {
+        "aux_id": "PozzettiAndrea/ComfyUI-Sharp",
+        "ver": "aa98b213e3d0770477bbf46046094c5cb8ff6052",
+        "Node name for S&R": "SharpPredict"
+      },
+      "widgets_values": [
+        30,
+        "sharp"
       ]
     },
     {
@@ -95,127 +154,69 @@
         {
           "name": "ply_path",
           "type": "STRING",
-          "link": 3
+          "link": 8
         },
         {
           "name": "extrinsics",
           "shape": 7,
           "type": "EXTRINSICS",
-          "link": 4
+          "link": 9
         },
         {
           "name": "intrinsics",
           "shape": 7,
           "type": "INTRINSICS",
-          "link": 5
+          "link": 10
         }
       ],
       "outputs": [],
       "properties": {
-        "cnr_id": "comfyui-geometrypack",
+        "aux_id": "PozzettiAndrea/ComfyUI-GeometryPack",
         "ver": "b7df285fc5b3fef7aad434d8b6e8698efed6358b",
-        "Node name for S&R": "GeomPackPreviewGaussian"
+        "Node name for S&R": "GeomPackPreviewGaussian",
+        "cnr_id": "comfyui-geometrypack"
       },
       "widgets_values": [
         ""
-      ]
-    },
-    {
-      "id": 3,
-      "type": "SharpPredict",
-      "pos": [
-        250,
-        -250
-      ],
-      "size": [
-        300,
-        150
-      ],
-      "flags": {},
-      "order": 2,
-      "mode": 0,
-      "inputs": [
-        {
-          "name": "model",
-          "type": "SHARP_MODEL",
-          "link": 1
-        },
-        {
-          "name": "image",
-          "type": "IMAGE",
-          "link": 2
-        }
-      ],
-      "outputs": [
-        {
-          "name": "ply_path",
-          "type": "STRING",
-          "links": [
-            3
-          ]
-        },
-        {
-          "name": "extrinsics",
-          "type": "EXTRINSICS",
-          "links": [
-            4
-          ]
-        },
-        {
-          "name": "intrinsics",
-          "type": "INTRINSICS",
-          "links": [
-            5
-          ]
-        }
-      ],
-      "properties": {
-        "aux_id": "PozzettiAndrea/ComfyUI-Sharp",
-        "ver": "9f1b9c726e2cfc0118866c3df783e7f6bc895226",
-        "Node name for S&R": "SharpPredict"
-      },
-      "widgets_values": [
-        0,
-        "sharp"
       ]
     }
   ],
   "links": [
     [
-      1,
+      6,
       2,
       0,
-      3,
+      5,
       0,
       "SHARP_MODEL"
     ],
     [
-      2,
+      7,
       1,
       0,
-      3,
+      5,
       1,
       "IMAGE"
     ],
     [
-      3,
-      3,
+      8,
+      5,
       0,
       4,
       0,
       "STRING"
     ],
     [
-      4,
-      3,
+      9,
+      5,
       1,
       4,
       1,
       "EXTRINSICS"
     ],
     [
+      10,
       5,
-      3,
       2,
       4,
       2,
@@ -228,8 +229,8 @@
     "ds": {
       "scale": 1,
       "offset": [
-        277.03125,
-        538.4453125
+        300.79296875,
+        604.72265625
       ]
     },
     "workflowRendererVersion": "LG",
