@@ -110,7 +110,7 @@ class LearnedAlignment(nn.Module):
             upsampled_encodings = F.interpolate(
                 depth_decoder_features,
                 size=(height, width),
-                mode="bilinear",
+                mode="nearest",
             )
             tensor_input = torch.cat([tensor_input, upsampled_encodings], dim=1)
         features = self.encoder(tensor_input)

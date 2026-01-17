@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+from PIL import Image
 
 # Try to import ComfyUI folder_paths for output directory
 try:
@@ -44,6 +45,7 @@ class SharpPredict:
                 "image": ("IMAGE",),
             },
             "optional": {
+                "mask": ("MASK",),
                 "focal_length_mm": ("FLOAT", {
                     "default": 30.0,
                     "min": 0.0,
@@ -54,6 +56,18 @@ class SharpPredict:
                 "output_prefix": ("STRING", {
                     "default": "sharp",
                     "tooltip": "Prefix for output PLY filename or folder name for batches."
+                }),
+                "ply_path": ("STRING", {
+                    "default": OUTPUT_DIR,
+                    "tooltip": "Custom path for PLY file or folder. If empty, uses default location."
+                }),
+                "save_thumbnail": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "Save a 128x128 center-cropped thumbnail next to PLY file."
+                }),
+                "compress": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Compress PLY file using SuperSplat format (smaller file size, lossy)."
                 }),
             }
         }
@@ -70,8 +84,12 @@ class SharpPredict:
         self,
         model: dict,
         image: torch.Tensor,
+        mask: torch.Tensor = None,
         focal_length_mm: float = 0.0,
         output_prefix: str = "sharp",
+        ply_path: str = "",
+        save_thumbnail: bool = True,
+        compress: bool = False,
     ):
         """Run SHARP inference and save PLY file(s).
 
@@ -80,7 +98,7 @@ class SharpPredict:
 
         Features are cached per image - changing focal_length with same image is instant.
         """
-        from sharp.utils.gaussians import save_ply, unproject_gaussians
+        from sharp.utils.gaussians import save_ply, save_ply_compressed, unproject_gaussians
 
         predictor = model["predictor"]
         device = torch.device(model["device"])
@@ -88,6 +106,12 @@ class SharpPredict:
         # Handle batch dimension
         if image.dim() == 3:
             image = image.unsqueeze(0)
+        
+        if mask is not None:
+            if mask.dim() == 2:
+                mask = mask.unsqueeze(0)
+            # Ensure mask batch size matches image batch size if possible
+            # (ComfyUI usually handles this but good to be safe)
 
         batch_size = image.shape[0]
         print(f"[SHARP] Processing {batch_size} image(s)")
@@ -95,20 +119,39 @@ class SharpPredict:
         # Ensure output directory exists
         os.makedirs(OUTPUT_DIR, exist_ok=True)
         timestamp = int(time.time() * 1000)
+        
+        # Determine extension
+        ext = ".compressed.ply" if compress else ".ply"
 
         # Determine output path(s)
-        if batch_size == 1:
-            # Single image: save directly as PLY file
-            output_filename = f"{output_prefix}_{timestamp}.ply"
-            output_path = os.path.join(OUTPUT_DIR, output_filename)
-            is_batch = False
+        if ply_path and ply_path.strip():
+            custom_path = ply_path.strip()
+            if batch_size == 1:
+                # Single image: use as full PLY path
+                ply_path_full = custom_path
+                os.makedirs(os.path.dirname(ply_path_full), exist_ok=True)
+                output_path = ply_path_full
+                is_batch = False
+            else:
+                # Multiple images: use as folder path
+                output_folder = custom_path
+                os.makedirs(output_folder, exist_ok=True)
+                output_path = output_folder
+                is_batch = True
         else:
-            # Multiple images: create folder
-            folder_name = f"{output_prefix}_{timestamp}"
-            output_folder = os.path.join(OUTPUT_DIR, folder_name)
-            os.makedirs(output_folder, exist_ok=True)
-            output_path = output_folder
-            is_batch = True
+            # Default logic
+            if batch_size == 1:
+                # Single image: save directly as PLY file
+                output_filename = f"{output_prefix}_{timestamp}{ext}"
+                output_path = os.path.join(OUTPUT_DIR, output_filename)
+                is_batch = False
+            else:
+                # Multiple images: create folder
+                folder_name = f"{output_prefix}_{timestamp}"
+                output_folder = os.path.join(OUTPUT_DIR, folder_name)
+                os.makedirs(output_folder, exist_ok=True)
+                output_path = output_folder
+                is_batch = True
 
         all_ply_paths = []
         all_extrinsics = []
@@ -119,6 +162,22 @@ class SharpPredict:
         for i in range(batch_size):
             # Extract single image from batch
             single_image = image[i:i+1]
+            
+            # Handle RGBA input
+            single_mask = None
+            if single_image.shape[-1] == 4:
+                # Extract alpha channel (0-1, where 1 is opaque)
+                # [1, H, W, 4] -> [1, H, W]
+                extracted_alpha = single_image[..., 3]
+                
+                # Use as mask if no explicit mask provided
+                if mask is None:
+                    print(f"[SHARP] Using alpha channel from image as mask.")
+                    single_mask = extracted_alpha
+                
+                # Convert to RGB for inference
+                single_image = single_image[..., :3]
+            
             image_np = comfy_to_numpy_rgb(single_image)
             height, width = image_np.shape[:2]
 
@@ -131,19 +190,52 @@ class SharpPredict:
             else:
                 f_px = convert_focallength(width, height, 30.0)
 
+            if mask is not None:
+                # Handle mask batching - if mask has fewer frames, repeat last or cycle?
+                # Standard Comfy behavior is usually 1:1 or broadcast 1 to N.
+                mask_idx = i if i < mask.shape[0] else 0
+                single_mask = mask[mask_idx]
+
             # Run inference with caching
             print(f"[SHARP] Running inference on image {i+1}/{batch_size}...")
-            gaussians = self._predict_image_cached(predictor, image_np, f_px, device)
+            gaussians = self._predict_image_cached(predictor, image_np, f_px, device, mask=single_mask)
 
             # Determine output filename
             if is_batch:
-                ply_filename = f"{i+1:03d}.ply"
+                ply_filename = f"{i+1:03d}{ext}"
                 ply_path = os.path.join(output_folder, ply_filename)
             else:
                 ply_path = output_path
 
             # Save PLY and get metadata
-            _, metadata = save_ply(gaussians, f_px, (height, width), Path(ply_path))
+            if compress:
+                metadata = save_ply_compressed(gaussians, Path(ply_path), f_px, (height, width))
+            else:
+                _, metadata = save_ply(gaussians, f_px, (height, width), Path(ply_path))
+
+            # Save thumbnail
+            if save_thumbnail:
+                try:
+                    # Convert numpy array to PIL Image
+                    pil_img = Image.fromarray(image_np)
+                    
+                    # Calculate crop box for center square
+                    min_dim = min(width, height)
+                    left = (width - min_dim) // 2
+                    top = (height - min_dim) // 2
+                    right = left + min_dim
+                    bottom = top + min_dim
+                    
+                    # Crop and resize
+                    thumb = pil_img.crop((left, top, right, bottom))
+                    thumb = thumb.resize((128, 128), Image.LANCZOS)
+                    
+                    # Save with same name as PLY but .png extension next to PLY
+                    thumb_path = os.path.splitext(ply_path)[0] + ".png"
+                    thumb.save(thumb_path)
+                    print(f"[SHARP] Saved thumbnail: {thumb_path}")
+                except Exception as e:
+                    print(f"[SHARP] Failed to save thumbnail: {e}")
 
             all_ply_paths.append(ply_path)
             all_extrinsics.append(metadata["extrinsic"])
@@ -169,6 +261,7 @@ class SharpPredict:
         image: np.ndarray,
         f_px: float,
         device: torch.device,
+        mask: torch.Tensor = None,
     ):
         """Predict Gaussians with caching of encoded features.
 
@@ -176,7 +269,7 @@ class SharpPredict:
         Changing focal_length reuses cached features (instant).
         """
         global _encode_cache
-        from sharp.utils.gaussians import unproject_gaussians
+        from sharp.utils.gaussians import unproject_gaussians, Gaussians3D
 
         internal_shape = (1536, 1536)
         height, width = image.shape[:2]
@@ -252,6 +345,45 @@ class SharpPredict:
         gaussians = unproject_gaussians(
             gaussians_ndc, torch.eye(4).to(device), intrinsics_resized, internal_shape
         )
+
+        if mask is not None:
+            # Resize mask to output resolution.
+            # Assuming square output resolution for simplicity as per predictor.output_resolution
+            out_res = predictor.output_resolution
+
+            # Mask is [H, W], add batch and channel dims: [1, 1, H, W]
+            mask_tensor = mask.float().to(device)
+            if mask_tensor.dim() == 2:
+                 mask_tensor = mask_tensor[None, None, ...]
+            elif mask_tensor.dim() == 3:
+                 mask_tensor = mask_tensor[:, None, ...]
+            
+            mask_resized = F.interpolate(
+                mask_tensor,
+                size=(out_res, out_res),
+                mode="nearest",
+            )
+            # Flatten mask: [1, 1, H, W] -> [H*W]
+            mask_flat = mask_resized.flatten()
+
+            # Determine number of layers
+            num_gaussians = gaussians.mean_vectors.shape[1]
+            num_pixels = mask_flat.shape[0]
+            num_layers = num_gaussians // num_pixels
+
+            # Repeat mask for all layers: [N*H*W]
+            mask_final = mask_flat.repeat(num_layers)
+
+            # Filter gaussians (keep where mask > 0.5)
+            keep_indices = mask_final > 0.5
+
+            gaussians = Gaussians3D(
+                mean_vectors=gaussians.mean_vectors[:, keep_indices, :],
+                singular_values=gaussians.singular_values[:, keep_indices, :],
+                quaternions=gaussians.quaternions[:, keep_indices, :],
+                colors=gaussians.colors[:, keep_indices, :],
+                opacities=gaussians.opacities[:, keep_indices],
+            )
 
         return gaussians
 

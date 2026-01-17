@@ -148,27 +148,33 @@ class LoadImageWithExif:
 
             if i.mode == 'I':
                 i = i.point(lambda x: x * (1 / 255))
-            image_rgb = i.convert("RGB")
+            
+            # Check if image has alpha
+            has_alpha = 'A' in i.getbands() or (i.mode == 'P' and 'transparency' in i.info)
+            
+            if has_alpha:
+                image_converted = i.convert("RGBA")
+            else:
+                image_converted = i.convert("RGB")
 
             if len(output_images) == 0:
-                w = image_rgb.size[0]
-                h = image_rgb.size[1]
+                w = image_converted.size[0]
+                h = image_converted.size[1]
 
             # Skip frames with different sizes
-            if image_rgb.size[0] != w or image_rgb.size[1] != h:
+            if image_converted.size[0] != w or image_converted.size[1] != h:
                 continue
 
             # Convert to tensor
-            image_np = np.array(image_rgb).astype(np.float32) / 255.0
+            image_np = np.array(image_converted).astype(np.float32) / 255.0
             image_tensor = torch.from_numpy(image_np)[None,]
 
             # Handle alpha/mask
-            if 'A' in i.getbands():
-                mask = np.array(i.getchannel('A')).astype(np.float32) / 255.0
-                mask = 1. - torch.from_numpy(mask)
-            elif i.mode == 'P' and 'transparency' in i.info:
-                mask = np.array(i.convert('RGBA').getchannel('A')).astype(np.float32) / 255.0
-                mask = 1. - torch.from_numpy(mask)
+            if has_alpha:
+                # Extract alpha channel for mask output (inverted as per ComfyUI standard)
+                # Alpha channel is at index 3 in RGBA
+                alpha = np.array(image_converted.split()[-1]).astype(np.float32) / 255.0
+                mask = 1. - torch.from_numpy(alpha)
             else:
                 mask = torch.zeros((64, 64), dtype=torch.float32, device="cpu")
 

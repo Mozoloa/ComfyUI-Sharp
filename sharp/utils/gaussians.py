@@ -148,21 +148,20 @@ def decompose_covariance_matrices(
     device = covariance_matrices.device
     dtype = covariance_matrices.dtype
 
-    # We convert to fp64 to avoid numerical errors.
-    covariance_matrices = covariance_matrices.detach().cpu().to(torch.float64)
-    rotations, singular_values_2, _ = torch.linalg.svd(covariance_matrices)
+    # Use GPU SVD for speed - float32 is sufficient for visualization
+    try:
+        rotations, singular_values_2, _ = torch.linalg.svd(covariance_matrices)
+    except RuntimeError:
+        # Fallback to CPU float64 for numerical stability
+        covariance_matrices = covariance_matrices.detach().cpu().to(torch.float64)
+        rotations, singular_values_2, _ = torch.linalg.svd(covariance_matrices)
 
     # NOTE: in SVD, it is possible that U and VT are both reflections.
-    # We need to correct them.
-    batch_idx, gaussian_idx = torch.where(torch.linalg.det(rotations) < 0)
-    num_reflections = len(gaussian_idx)
-    if num_reflections > 0:
-        LOGGER.warning(
-            "Received %d reflection matrices from SVD. Flipping them to rotations.",
-            num_reflections,
-        )
-        # Flip the last column of reflection and make it a rotation.
-        rotations[batch_idx, gaussian_idx, :, -1] *= -1
+    # We need to correct them by flipping the last column.
+    det_sign = torch.linalg.det(rotations).sign()[..., None, None]
+    rotations = rotations.clone()
+    rotations[..., :, 2:3] = rotations[..., :, 2:3] * det_sign
+
     quaternions = linalg.quaternions_from_rotation_matrices(rotations)
     quaternions = quaternions.to(dtype=dtype, device=device)
     singular_values = singular_values_2.sqrt().to(dtype=dtype, device=device)
@@ -441,3 +440,263 @@ def save_ply(
     plydata.write(path)
 
     return plydata, metadata
+
+
+def save_ply_compressed(
+    gaussians: Gaussians3D,
+    path: Path,
+    f_px: float,
+    image_shape: tuple[int, int],
+) -> dict:
+    """Save a predicted Gaussian3D to a compressed PLY file (SuperSplat format)."""
+    import struct
+
+    # 1. Prepare Data
+    # Positions
+    xyz = gaussians.mean_vectors.flatten(0, 1).detach().cpu().numpy()
+    # Scales (Log) - SuperSplat expects log scales
+    scales = torch.log(gaussians.singular_values).flatten(0, 1).detach().cpu().numpy()
+    # Quaternions
+    rot = gaussians.quaternions.flatten(0, 1).detach().cpu().numpy()
+    # Colors (Linear -> sRGB)
+    colors_linear = gaussians.colors.flatten(0, 1)
+    colors_srgb = cs_utils.linearRGB2sRGB(colors_linear).detach().cpu().numpy()
+    # Opacities (Logits -> Sigmoid)
+    opacities = torch.sigmoid(gaussians.opacities).flatten(0, 1).detach().cpu().numpy()
+
+    # 2. Filter
+    # Filter out low opacity (< 1/255) and invalid values
+    min_opacity = 1.0 / 255.0
+    mask = (opacities > min_opacity) & \
+           np.isfinite(xyz).all(axis=1) & \
+           np.isfinite(scales).all(axis=1) & \
+           np.isfinite(rot).all(axis=1) & \
+           np.isfinite(colors_srgb).all(axis=1)
+    
+    xyz = xyz[mask]
+    scales = scales[mask]
+    rot = rot[mask]
+    colors_srgb = colors_srgb[mask]
+    opacities = opacities[mask]
+    
+    num_splats = len(xyz)
+    if num_splats == 0:
+        LOGGER.warning("No valid splats to save after compression filtering.")
+        # Return dummy metadata
+        return {}
+
+    # 3. Morton Sort
+    # Calculate scene bounds
+    min_pos = xyz.min(axis=0)
+    max_pos = xyz.max(axis=0)
+    extent = max_pos - min_pos
+    max_extent = extent.max()
+    if max_extent == 0: max_extent = 1.0
+    
+    # Normalize positions to [0, 1023] for Morton code
+    norm_pos = ((xyz - min_pos) / max_extent * 1023).astype(np.uint32)
+    norm_pos = np.clip(norm_pos, 0, 1023)
+    
+    # Interleave bits (Simple 3D Morton)
+    def part1by2(n):
+        n &= 0x000003ff
+        n = (n ^ (n << 16)) & 0xff0000ff
+        n = (n ^ (n <<  8)) & 0x0300f00f
+        n = (n ^ (n <<  4)) & 0x030c30c3
+        n = (n ^ (n <<  2)) & 0x09249249
+        return n
+    
+    morton_codes = (part1by2(norm_pos[:, 2]) << 2) + \
+                   (part1by2(norm_pos[:, 1]) << 1) + \
+                   part1by2(norm_pos[:, 0])
+    
+    sort_indices = np.argsort(morton_codes)
+    
+    xyz = xyz[sort_indices]
+    scales = scales[sort_indices]
+    rot = rot[sort_indices]
+    colors_srgb = colors_srgb[sort_indices]
+    opacities = opacities[sort_indices]
+
+    # 4. Chunking
+    chunk_size = 256
+    num_chunks = (num_splats + chunk_size - 1) // chunk_size
+    
+    # Pad to multiple of 256
+    pad_size = num_chunks * chunk_size - num_splats
+    if pad_size > 0:
+        xyz = np.pad(xyz, ((0, pad_size), (0, 0)), mode='edge')
+        scales = np.pad(scales, ((0, pad_size), (0, 0)), mode='edge')
+        rot = np.pad(rot, ((0, pad_size), (0, 0)), mode='edge')
+        colors_srgb = np.pad(colors_srgb, ((0, pad_size), (0, 0)), mode='edge')
+        opacities = np.pad(opacities, (0, pad_size), mode='edge')
+
+    # Reshape into chunks
+    xyz_chunks = xyz.reshape(num_chunks, chunk_size, 3)
+    scales_chunks = scales.reshape(num_chunks, chunk_size, 3)
+    rot_chunks = rot.reshape(num_chunks, chunk_size, 4)
+    colors_chunks = colors_srgb.reshape(num_chunks, chunk_size, 3)
+    opacities_chunks = opacities.reshape(num_chunks, chunk_size)
+
+    # 5. Calculate Bounds & Pack
+    
+    def pack_11_10_11(x, y, z):
+        ix = (x * 2047 + 0.5).astype(np.uint32)
+        iy = (y * 1023 + 0.5).astype(np.uint32)
+        iz = (z * 2047 + 0.5).astype(np.uint32)
+        return (ix << 21) | (iy << 11) | iz
+
+    def pack_8_8_8_8(x, y, z, w):
+        ix = (x * 255 + 0.5).astype(np.uint32)
+        iy = (y * 255 + 0.5).astype(np.uint32)
+        iz = (z * 255 + 0.5).astype(np.uint32)
+        iw = (w * 255 + 0.5).astype(np.uint32)
+        return (ix << 24) | (iy << 16) | (iz << 8) | iw
+
+    def pack_rot(q):
+        q_norm = np.linalg.norm(q, axis=-1, keepdims=True)
+        q = q / q_norm
+        abs_q = np.abs(q)
+        largest_idx = np.argmax(abs_q, axis=-1)
+        largest_val = q[np.arange(len(q)), largest_idx]
+        sign_flip = np.where(largest_val < 0, -1.0, 1.0)[:, None]
+        q = q * sign_flip
+        
+        packed = largest_idx.astype(np.uint32)
+        norm_factor = np.sqrt(2) * 0.5
+        
+        mask = np.ones_like(q, dtype=bool)
+        mask[np.arange(len(q)), largest_idx] = False
+        others = q[mask].reshape(len(q), 3)
+        others = others * norm_factor + 0.5
+        others = np.clip(others, 0, 1)
+        
+        i0 = (others[:, 0] * 1023 + 0.5).astype(np.uint32)
+        i1 = (others[:, 1] * 1023 + 0.5).astype(np.uint32)
+        i2 = (others[:, 2] * 1023 + 0.5).astype(np.uint32)
+        
+        packed = (packed << 10) | i0
+        packed = (packed << 10) | i1
+        packed = (packed << 10) | i2
+        return packed
+
+    # Bounds
+    min_p = xyz_chunks.min(axis=1)
+    max_p = xyz_chunks.max(axis=1)
+    
+    min_s = scales_chunks.min(axis=1)
+    max_s = scales_chunks.max(axis=1)
+    
+    # Clamp scales to [-20, 20] BEFORE normalization, just like SuperSplat
+    min_s = np.clip(min_s, -20, 20)
+    max_s = np.clip(max_s, -20, 20)
+    
+    # Also clamp the actual scale values to match the bounds
+    scales_chunks = np.clip(scales_chunks, -20, 20)
+    
+    min_c = colors_chunks.min(axis=1)
+    max_c = colors_chunks.max(axis=1)
+    
+    # Normalize and Pack
+    denom_p = max_p - min_p
+    denom_p[denom_p < 1e-5] = 1.0
+    norm_p = np.clip((xyz_chunks - min_p[:, None, :]) / denom_p[:, None, :], 0, 1)
+    packed_pos = pack_11_10_11(norm_p[..., 0], norm_p[..., 1], norm_p[..., 2])
+    
+    denom_s = max_s - min_s
+    denom_s[denom_s < 1e-5] = 1.0
+    norm_s = np.clip((scales_chunks - min_s[:, None, :]) / denom_s[:, None, :], 0, 1)
+    packed_scale = pack_11_10_11(norm_s[..., 0], norm_s[..., 1], norm_s[..., 2])
+    
+    denom_c = max_c - min_c
+    denom_c[denom_c < 1e-5] = 1.0
+    norm_c = np.clip((colors_chunks - min_c[:, None, :]) / denom_c[:, None, :], 0, 1)
+    packed_color = pack_8_8_8_8(norm_c[..., 0], norm_c[..., 1], norm_c[..., 2], opacities_chunks)
+    
+    packed_rot = pack_rot(rot_chunks.reshape(-1, 4)).reshape(num_chunks, chunk_size)
+    
+    # Flatten
+    packed_pos = packed_pos.flatten()[:num_splats]
+    packed_scale = packed_scale.flatten()[:num_splats]
+    packed_color = packed_color.flatten()[:num_splats]
+    packed_rot = packed_rot.flatten()[:num_splats]
+    
+    # 6. Write File
+    header = f"""ply
+format binary_little_endian 1.0
+comment Generated by ComfyUI-Sharp
+element chunk {num_chunks}
+property float min_x
+property float min_y
+property float min_z
+property float max_x
+property float max_y
+property float max_z
+property float min_scale_x
+property float min_scale_y
+property float min_scale_z
+property float max_scale_x
+property float max_scale_y
+property float max_scale_z
+property float min_r
+property float min_g
+property float min_b
+property float max_r
+property float max_g
+property float max_b
+element vertex {num_splats}
+property uint packed_position
+property uint packed_rotation
+property uint packed_scale
+property uint packed_color
+end_header
+"""
+    
+    with open(path, 'wb') as f:
+        f.write(header.encode('utf-8'))
+        
+        chunk_data = np.stack([
+            min_p[..., 0], min_p[..., 1], min_p[..., 2],
+            max_p[..., 0], max_p[..., 1], max_p[..., 2],
+            min_s[..., 0], min_s[..., 1], min_s[..., 2],
+            max_s[..., 0], max_s[..., 1], max_s[..., 2],
+            min_c[..., 0], min_c[..., 1], min_c[..., 2],
+            max_c[..., 0], max_c[..., 1], max_c[..., 2],
+        ], axis=1).astype('<f4')
+        chunk_data.tofile(f)
+        
+        vertex_data = np.stack([
+            packed_pos,
+            packed_rot,
+            packed_scale,
+            packed_color
+        ], axis=1).astype('<u4')
+        vertex_data.tofile(f)
+
+    # Metadata generation
+    image_height, image_width = image_shape
+    disparity = 1.0 / gaussians.mean_vectors[0, ..., -1]
+    quantiles = (
+        torch.quantile(disparity, q=torch.tensor([0.1, 0.9], device=disparity.device))
+        .float()
+        .cpu()
+        .numpy()
+    )
+    intrinsic = [
+        [f_px, 0, image_width * 0.5],
+        [0, f_px, image_height * 0.5],
+        [0, 0, 1],
+    ]
+    metadata = {
+        "num_gaussians": num_splats,
+        "image_width": image_width,
+        "image_height": image_height,
+        "focal_length_px": f_px,
+        "intrinsic": intrinsic,
+        "extrinsic": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+        "disparity_range": [float(quantiles[0]), float(quantiles[1])],
+        "color_space": "sRGB",
+        "version": [1, 5, 0],
+    }
+    
+    return metadata
