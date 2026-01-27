@@ -69,6 +69,13 @@ class SharpPredict:
                     "default": False,
                     "tooltip": "Compress PLY file using SuperSplat format (smaller file size, lossy)."
                 }),
+                "mask_threshold": ("FLOAT", {
+                    "default": 0.05,
+                    "min": 0.0,
+                    "max": 1.0,
+                    "step": 0.01,
+                    "tooltip": "Splats with mask value below this are deleted. Higher = more aggressive removal."
+                }),
             }
         }
 
@@ -90,6 +97,7 @@ class SharpPredict:
         ply_path: str = "",
         save_thumbnail: bool = True,
         compress: bool = False,
+        mask_threshold: float = 0.05,
     ):
         """Run SHARP inference and save PLY file(s).
 
@@ -198,7 +206,7 @@ class SharpPredict:
 
             # Run inference with caching
             print(f"[SHARP] Running inference on image {i+1}/{batch_size}...")
-            gaussians = self._predict_image_cached(predictor, image_np, f_px, device, mask=single_mask)
+            gaussians = self._predict_image_cached(predictor, image_np, f_px, device, mask=single_mask, mask_threshold=mask_threshold)
 
             # Determine output filename
             if is_batch:
@@ -262,6 +270,7 @@ class SharpPredict:
         f_px: float,
         device: torch.device,
         mask: torch.Tensor = None,
+        mask_threshold: float = 0.05,
     ):
         """Predict Gaussians with caching of encoded features.
 
@@ -347,8 +356,7 @@ class SharpPredict:
         )
 
         if mask is not None:
-            # Resize mask to output resolution.
-            # Assuming square output resolution for simplicity as per predictor.output_resolution
+            # Resize mask to output resolution with bilinear for smooth edges
             out_res = predictor.output_resolution
 
             # Mask is [H, W], add batch and channel dims: [1, 1, H, W]
@@ -361,7 +369,8 @@ class SharpPredict:
             mask_resized = F.interpolate(
                 mask_tensor,
                 size=(out_res, out_res),
-                mode="nearest",
+                mode="bilinear",
+                align_corners=False,
             )
             # Flatten mask: [1, 1, H, W] -> [H*W]
             mask_flat = mask_resized.flatten()
@@ -374,15 +383,23 @@ class SharpPredict:
             # Repeat mask for all layers: [N*H*W]
             mask_final = mask_flat.repeat(num_layers)
 
-            # Filter gaussians (keep where mask > 0.5)
-            keep_indices = mask_final > 0.5
+            # Filter out splats below threshold (removes invisible bloat)
+            keep_indices = mask_final >= mask_threshold
+
+            # Remap mask values from [threshold, 1] to [0, 1] for smooth falloff
+            # This ensures splats at the threshold edge start at 0 opacity
+            mask_remapped = (mask_final - mask_threshold) / (1.0 - mask_threshold + 1e-6)
+            mask_remapped = mask_remapped.clamp(0.0, 1.0)
+
+            # Modulate opacity by remapped mask value
+            modulated_opacities = gaussians.opacities.squeeze(0) * mask_remapped
 
             gaussians = Gaussians3D(
                 mean_vectors=gaussians.mean_vectors[:, keep_indices, :],
                 singular_values=gaussians.singular_values[:, keep_indices, :],
                 quaternions=gaussians.quaternions[:, keep_indices, :],
                 colors=gaussians.colors[:, keep_indices, :],
-                opacities=gaussians.opacities[:, keep_indices],
+                opacities=modulated_opacities[keep_indices].unsqueeze(0),
             )
 
         return gaussians

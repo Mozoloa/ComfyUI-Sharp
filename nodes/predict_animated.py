@@ -78,6 +78,13 @@ class SharpPredictAnimated:
                     "default": True,
                     "tooltip": "Use compressed PLY format (16x smaller, lossy)."
                 }),
+                "mask_threshold": ("FLOAT", {
+                    "default": 0.05,
+                    "min": 0.0,
+                    "max": 1.0,
+                    "step": 0.01,
+                    "tooltip": "Splats with mask value below this are deleted. Higher = more aggressive removal."
+                }),
             }
         }
 
@@ -99,6 +106,7 @@ class SharpPredictAnimated:
         lock_camera: bool = True,
         output_prefix: str = "animated",
         compress: bool = True,
+        mask_threshold: float = 0.05,
     ):
         """Process video frames and create animated splat sequence."""
         from sharp.utils.gaussians import save_ply, save_ply_compressed, unproject_gaussians, Gaussians3D
@@ -185,7 +193,7 @@ class SharpPredictAnimated:
 
             # Apply mask if provided (filter out background splats)
             if single_mask is not None:
-                gaussians = self._apply_mask(gaussians, single_mask, predictor.output_resolution, device)
+                gaussians = self._apply_mask(gaussians, single_mask, predictor.output_resolution, device, mask_threshold)
 
             # Serialize frame to PLY bytes
             num_gaussians = gaussians.mean_vectors.shape[1]
@@ -278,11 +286,12 @@ class SharpPredictAnimated:
         mask: torch.Tensor,
         output_resolution: int,
         device: torch.device,
+        mask_threshold: float = 0.05,
     ):
-        """Apply mask to filter out background gaussians."""
+        """Apply mask to filter out background gaussians with smooth opacity falloff."""
         from sharp.utils.gaussians import Gaussians3D
 
-        # Resize mask to output resolution
+        # Resize mask to output resolution with bilinear for smooth edges
         mask_tensor = mask.float().to(device)
         if mask_tensor.dim() == 2:
             mask_tensor = mask_tensor[None, None, ...]
@@ -292,7 +301,8 @@ class SharpPredictAnimated:
         mask_resized = F.interpolate(
             mask_tensor,
             size=(output_resolution, output_resolution),
-            mode="nearest",
+            mode="bilinear",
+            align_corners=False,
         )
         mask_flat = mask_resized.flatten()
 
@@ -304,15 +314,23 @@ class SharpPredictAnimated:
         # Repeat mask for all layers
         mask_final = mask_flat.repeat(num_layers)
 
-        # Filter gaussians (keep where mask > 0.5)
-        keep_indices = mask_final > 0.5
+        # Filter out splats below threshold (removes invisible bloat)
+        keep_indices = mask_final >= mask_threshold
+
+        # Remap mask values from [threshold, 1] to [0, 1] for smooth falloff
+        # This ensures splats at the threshold edge start at 0 opacity
+        mask_remapped = (mask_final - mask_threshold) / (1.0 - mask_threshold + 1e-6)
+        mask_remapped = mask_remapped.clamp(0.0, 1.0)
+
+        # Modulate opacity by remapped mask value
+        modulated_opacities = gaussians.opacities.squeeze(0) * mask_remapped
 
         return Gaussians3D(
             mean_vectors=gaussians.mean_vectors[:, keep_indices, :],
             singular_values=gaussians.singular_values[:, keep_indices, :],
             quaternions=gaussians.quaternions[:, keep_indices, :],
             colors=gaussians.colors[:, keep_indices, :],
-            opacities=gaussians.opacities[:, keep_indices],
+            opacities=modulated_opacities[keep_indices].unsqueeze(0),
         )
 
     def _gaussians_to_ply_bytes(
