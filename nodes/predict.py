@@ -258,10 +258,9 @@ class SharpPredict:
                 img_intrinsics = None
             elif fov_degrees > 0:
                 import math
-                f_mm = 36.0 / (2.0 * math.tan(math.radians(fov_degrees / 2.0)))
-                f_px = convert_focallength(width, height, f_mm)
+                f_px = width / (2.0 * math.tan(math.radians(fov_degrees / 2.0)))
                 if i == 0:
-                    log.info(f"FOV {fov_degrees:.1f}° -> {f_mm:.1f}mm -> {f_px:.1f}px")
+                    log.info(f"Horizontal FOV {fov_degrees:.1f}° -> {f_px:.1f}px")
                 img_extrinsics = None
                 img_intrinsics = None
             else:

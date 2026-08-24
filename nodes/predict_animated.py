@@ -297,10 +297,9 @@ class SharpPredictAnimated:
                         log(f"Using focal_length_px directly: {f_px:.1f}px")
                 elif fov_degrees > 0:
                     import math
-                    f_mm = 36.0 / (2.0 * math.tan(math.radians(fov_degrees / 2.0)))
-                    f_px = convert_focallength(width, height, f_mm)
+                    f_px = width / (2.0 * math.tan(math.radians(fov_degrees / 2.0)))
                     if i == 0:
-                        log(f"FOV {fov_degrees:.1f}° -> {f_mm:.1f}mm -> {f_px:.1f}px")
+                        log(f"Horizontal FOV {fov_degrees:.1f}° -> {f_px:.1f}px")
                 elif focal_length_mm > 0:
                     f_px = convert_focallength(width, height, focal_length_mm)
                 else:
