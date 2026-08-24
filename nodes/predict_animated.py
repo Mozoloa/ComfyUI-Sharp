@@ -40,8 +40,8 @@ from .sharp.gaussians import apply_transform
 # File format constants
 SPLATSEQ_MAGIC = b'SPLATSEQ'
 SPLATSEQ_VERSION = 1
-SPLATSTREAM_MAGIC = b'NGTYSTRM'
-SPLATSTREAM_VERSION = 2
+SPLATSTREAM_MAGIC = b'EMSSPLAT'
+SPLATSTREAM_VERSION = 1
 
 
 class SharpPredictAnimated:
@@ -1297,10 +1297,10 @@ class SharpPredictAnimated:
         temporal_diagnostics: list | None = None,
         generation_profile: dict | None = None,
     ):
-        """Write the NGTY v2 indexed animation container.
+        """Write the EMS indexed animation container.
 
         Layout:
-        - 8 bytes: ``NGTYSTRM`` magic
+        - 8 bytes: ``EMSSPLAT`` magic
         - uint32 LE: version
         - uint32 LE: UTF-8 JSON manifest length
         - manifest
@@ -1318,8 +1318,9 @@ class SharpPredictAnimated:
 
         frame_count = len(frame_data_list)
         manifest = {
-            "format": "ngty-splat-stream",
+            "format": "ems-splat-stream",
             "version": SPLATSTREAM_VERSION,
+            "coordinate_system": "right-handed-y-up-negative-z-forward",
             "fps": float(fps),
             "frame_count": frame_count,
             "duration_seconds": frame_count / float(fps),
