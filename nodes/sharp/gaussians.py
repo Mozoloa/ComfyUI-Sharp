@@ -12,10 +12,10 @@ from typing import Any, Literal, NamedTuple
 
 import numpy as np
 import torch
-from plyfile import PlyData, PlyElement
+from plyfile import PlyData
 
-from sharp.utils import color_space as cs_utils
-from sharp.utils import linalg
+from . import color_space as cs_utils
+from . import linalg
 
 LOGGER = logging.getLogger(__name__)
 
@@ -148,19 +148,19 @@ def decompose_covariance_matrices(
     device = covariance_matrices.device
     dtype = covariance_matrices.dtype
 
-    # Use GPU SVD for speed - float32 is sufficient for visualization
-    try:
-        rotations, singular_values_2, _ = torch.linalg.svd(covariance_matrices)
-    except RuntimeError:
-        # Fallback to CPU float64 for numerical stability
-        covariance_matrices = covariance_matrices.detach().cpu().to(torch.float64)
-        rotations, singular_values_2, _ = torch.linalg.svd(covariance_matrices)
+    # MPS doesn't support linalg.svd — move to CPU for that device only.
+    if device.type == "mps":
+        covariance_matrices = covariance_matrices.detach().cpu().float()
+    else:
+        covariance_matrices = covariance_matrices.detach().float()
 
-    # NOTE: in SVD, it is possible that U and VT are both reflections.
-    # We need to correct them by flipping the last column.
-    det_sign = torch.linalg.det(rotations).sign()[..., None, None]
-    rotations = rotations.clone()
-    rotations[..., :, 2:3] = rotations[..., :, 2:3] * det_sign
+    rotations, singular_values_2, _ = torch.linalg.svd(covariance_matrices)
+
+    # Vectorized reflection fix — ensure proper rotations (det > 0)
+    dets = torch.linalg.det(rotations)
+    mask = dets < 0
+    if mask.any():
+        rotations[mask, :, -1] *= -1
 
     quaternions = linalg.quaternions_from_rotation_matrices(rotations)
     quaternions = quaternions.to(dtype=dtype, device=device)
@@ -345,11 +345,11 @@ def load_ply(path: Path) -> tuple[Gaussians3D, SceneMetaData]:
 @torch.no_grad()
 def save_ply(
     gaussians: Gaussians3D, f_px: float, image_shape: tuple[int, int], path: Path
-) -> tuple[PlyData, dict]:
+) -> tuple[None, dict]:
     """Save a predicted Gaussian3D to a ply file.
 
     Returns:
-        tuple: (PlyData, metadata_dict) where metadata_dict contains camera and scene info.
+        tuple: (None, metadata_dict) where metadata_dict contains camera and scene info.
     """
 
     def _inverse_sigmoid(tensor: torch.Tensor) -> torch.Tensor:
@@ -390,21 +390,29 @@ def save_ply(
         dim=1,
     )
 
-    dtype_full = [
-        (attribute, "f4")
-        for attribute in ["x", "y", "z"]
+    property_names = (
+        ["x", "y", "z"]
         + [f"f_dc_{i}" for i in range(3)]
         + ["opacity"]
         + [f"scale_{i}" for i in range(3)]
         + [f"rot_{i}" for i in range(4)]
-    ]
+    )
 
     num_gaussians = len(xyz)
-    elements = np.empty(num_gaussians, dtype=dtype_full)
-    elements[:] = list(map(tuple, attributes.detach().cpu().numpy()))
-    vertex_elements = PlyElement.describe(elements, "vertex")
 
-    # Build metadata dictionary instead of embedding in PLY
+    # Write binary PLY directly (bypasses plyfile's slow structured array path)
+    header = "ply\nformat binary_little_endian 1.0\n"
+    header += f"element vertex {num_gaussians}\n"
+    for name in property_names:
+        header += f"property float {name}\n"
+    header += "end_header\n"
+
+    data = attributes.detach().cpu().to(torch.float32).contiguous().numpy()
+    with open(path, "wb") as f:
+        f.write(header.encode("ascii"))
+        data.tofile(f)
+
+    # Build metadata dictionary
     image_height, image_width = image_shape
 
     # Calculate disparity quantiles
@@ -435,14 +443,13 @@ def save_ply(
         "version": [1, 5, 0],
     }
 
-    # Save only vertex data (standard 3DGS PLY format for compatibility)
-    plydata = PlyData([vertex_elements])
-    plydata.write(path)
-
-    return plydata, metadata
+    return None, metadata
 
 
-def compress_gaussians_to_ply_bytes(gaussians: Gaussians3D) -> tuple[bytes, int]:
+def compress_gaussians_to_ply_bytes(
+    gaussians: Gaussians3D,
+    stable_grid_shape: tuple[int, int] | None = None,
+) -> tuple[bytes, int]:
     """Compress Gaussians to PLY bytes (SuperSplat format).
     
     This is the core compression function used by both save_ply_compressed 
@@ -461,35 +468,76 @@ def compress_gaussians_to_ply_bytes(gaussians: Gaussians3D) -> tuple[bytes, int]
     colors_srgb = cs_utils.linearRGB2sRGB(gaussians.colors.flatten(0, 1))
     colors_sh = convert_rgb_to_spherical_harmonics(colors_srgb).detach().cpu().numpy().astype(np.float32)
     opacities_sigmoid = gaussians.opacities.flatten(0, 1).detach().cpu().numpy().astype(np.float32)
+
+    # Compressed PLY stores alpha as UNORM8 and NextPlayer clips packed alpha
+    # bytes 0 and 1 (alpha <= 1/255). Decide from the exact integer produced by
+    # pack_8_8_8_8 instead of a float threshold: retaining either byte costs
+    # file size, upload, sorting and overdraw while producing no pixels.
+    packed_alpha = (np.clip(opacities_sigmoid, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    alpha_survives_nextplayer = packed_alpha > 1
     opacities_sigmoid = np.clip(opacities_sigmoid, 1e-7, 1 - 1e-7)
     opacities = np.log(opacities_sigmoid / (1.0 - opacities_sigmoid)).astype(np.float32)
 
-    # 2. Filter invalid values only
-    mask = (np.isfinite(xyz).all(axis=1) & np.isfinite(scales).all(axis=1) & 
-            np.isfinite(rot).all(axis=1) & np.isfinite(colors_sh).all(axis=1) & np.isfinite(opacities))
-    xyz, scales, rot, colors_sh, opacities = xyz[mask], scales[mask], rot[mask], colors_sh[mask], opacities[mask]
+    # 2. Static/independent files omit only values that quantize to exactly zero
+    # alpha. Temporal experiments instead retain every finite SHARP grid slot:
+    # changing the count by a few thousand invisible splats destroys identity
+    # for all ~1.18M slots and forces every animation sample to be a keyframe.
+    finite = (np.isfinite(xyz).all(axis=1) & np.isfinite(scales).all(axis=1) &
+              np.isfinite(rot).all(axis=1) & np.isfinite(colors_sh).all(axis=1) &
+              np.isfinite(opacities))
+    if stable_grid_shape is not None:
+        if not finite.all():
+            invalid = int((~finite).sum())
+            raise ValueError(f"Stable temporal layout contains {invalid} non-finite Gaussian slots")
+    else:
+        mask = finite & alpha_survives_nextplayer
+        xyz, scales, rot, colors_sh, opacities = (
+            xyz[mask], scales[mask], rot[mask], colors_sh[mask], opacities[mask]
+        )
     
     num_splats = len(xyz)
     if num_splats == 0:
         return b"ply\nformat binary_little_endian 1.0\nelement vertex 0\nend_header\n", 0
 
-    # 3. Morton Sort
-    min_pos, max_pos = xyz.min(axis=0), xyz.max(axis=0)
-    extent = max_pos - min_pos
-    max_extent = max(extent.max(), 1e-5)
-    norm_pos = ((xyz - min_pos) / max_extent * 1023).astype(np.uint32)
-    norm_pos = np.clip(norm_pos, 0, 1023)
-    
-    def part1by2(n):
-        n &= 0x000003ff
-        n = (n ^ (n << 16)) & 0xff0000ff
-        n = (n ^ (n <<  8)) & 0x0300f00f
-        n = (n ^ (n <<  4)) & 0x030c30c3
-        n = (n ^ (n <<  2)) & 0x09249249
-        return n
-    
-    morton_codes = (part1by2(norm_pos[:, 2]) << 2) + (part1by2(norm_pos[:, 1]) << 1) + part1by2(norm_pos[:, 0])
-    sort_indices = np.argsort(morton_codes)
+    # 3. Spatial ordering. Independent files use 3D Morton order. A stable
+    # SHARP animation uses fixed 16x16 raster tiles per Gaussian layer, making
+    # each 256-splat quantization chunk spatially local without frame-dependent
+    # permutations. The order is also directly representable as codec-friendly
+    # 2D attribute planes.
+    if stable_grid_shape is not None:
+        grid_height, grid_width = stable_grid_shape
+        pixels = grid_height * grid_width
+        if grid_height % 16 or grid_width % 16 or num_splats % pixels:
+            raise ValueError(
+                f"Stable temporal layout requires 16-aligned grid layers; got "
+                f"{grid_width}x{grid_height} for {num_splats} splats"
+            )
+        layers = num_splats // pixels
+        sort_indices = (
+            np.arange(num_splats, dtype=np.int64)
+            .reshape(layers, grid_height // 16, 16, grid_width // 16, 16)
+            .transpose(0, 1, 3, 2, 4)
+            .reshape(-1)
+        )
+    else:
+        min_pos, max_pos = xyz.min(axis=0), xyz.max(axis=0)
+        extent = max_pos - min_pos
+        max_extent = max(extent.max(), 1e-5)
+        norm_pos = ((xyz - min_pos) / max_extent * 1023).astype(np.uint32)
+        norm_pos = np.clip(norm_pos, 0, 1023)
+
+        def part1by2(n):
+            n &= 0x000003ff
+            n = (n ^ (n << 16)) & 0xff0000ff
+            n = (n ^ (n << 8)) & 0x0300f00f
+            n = (n ^ (n << 4)) & 0x030c30c3
+            n = (n ^ (n << 2)) & 0x09249249
+            return n
+
+        morton_codes = ((part1by2(norm_pos[:, 2]) << 2)
+                        + (part1by2(norm_pos[:, 1]) << 1)
+                        + part1by2(norm_pos[:, 0]))
+        sort_indices = np.argsort(morton_codes)
     xyz, scales, rot, colors_sh, opacities = xyz[sort_indices], scales[sort_indices], rot[sort_indices], colors_sh[sort_indices], opacities[sort_indices]
 
     # 4. Chunking - pad and reshape for vectorized processing
@@ -592,7 +640,17 @@ def compress_gaussians_to_ply_bytes(gaussians: Gaussians3D) -> tuple[bytes, int]
     packed_rot = packed_rot.flatten()[:num_splats]
 
     # 9. Write to buffer
-    header = f"ply\nformat binary_little_endian 1.0\ncomment Generated by ComfyUI-Sharp\nelement chunk {num_chunks}\nproperty float min_x\nproperty float min_y\nproperty float min_z\nproperty float max_x\nproperty float max_y\nproperty float max_z\nproperty float min_scale_x\nproperty float min_scale_y\nproperty float min_scale_z\nproperty float max_scale_x\nproperty float max_scale_y\nproperty float max_scale_z\nproperty float min_r\nproperty float min_g\nproperty float min_b\nproperty float max_r\nproperty float max_g\nproperty float max_b\nelement vertex {num_splats}\nproperty uint packed_position\nproperty uint packed_rotation\nproperty uint packed_scale\nproperty uint packed_color\nend_header\n"
+    header_core = f"ply\nformat binary_little_endian 1.0\ncomment Generated by ComfyUI-Sharp\nelement chunk {num_chunks}\nproperty float min_x\nproperty float min_y\nproperty float min_z\nproperty float max_x\nproperty float max_y\nproperty float max_z\nproperty float min_scale_x\nproperty float min_scale_y\nproperty float min_scale_z\nproperty float max_scale_x\nproperty float max_scale_y\nproperty float max_scale_z\nproperty float min_r\nproperty float min_g\nproperty float min_b\nproperty float max_r\nproperty float max_g\nproperty float max_b\nelement vertex {num_splats}\nproperty uint packed_position\nproperty uint packed_rotation\nproperty uint packed_scale\nproperty uint packed_color\n"
+    header_end = "end_header\n"
+    # NextPlayer's zero-copy parser creates Float32Array/Uint32Array views over
+    # the ranged frame buffer. Keep the binary body naturally aligned for all
+    # digit lengths of chunk/splat counts; otherwise the browser must fall back
+    # to the generic copying parser for an otherwise identical file.
+    required_modulo = (-(len(header_core.encode("ascii")) + len(header_end))) % 4
+    if required_modulo:
+        padding_chars = (required_modulo - len("comment \n")) % 4
+        header_core += f"comment {'p' * padding_chars}\n"
+    header = header_core + header_end
     
     chunk_data = np.stack([
         min_p[..., 0], min_p[..., 1], min_p[..., 2],
@@ -620,8 +678,9 @@ def save_ply_compressed(
 ) -> dict:
     """Save a predicted Gaussian3D to a compressed PLY file (SuperSplat format).
     
-    This implementation matches SuperSplat's serializePlyCompressed exactly:
-    - No opacity filtering (SuperSplat default is minOpacity=0)
+    This implementation matches SuperSplat's compressed representation:
+    - Splats whose UNORM8 alpha byte is 0 or 1 are omitted losslessly for
+      NextPlayer's alpha <= 1/255 renderer contract
     - Colors stored as SH coefficients, converted to display colors per-chunk
     - Morton sorting for spatial coherence
     - 256-splat chunks with per-chunk min/max bounds

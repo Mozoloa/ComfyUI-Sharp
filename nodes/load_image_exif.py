@@ -4,11 +4,14 @@ Loads an image and extracts focal length from EXIF metadata.
 """
 
 import hashlib
+import logging
 import os
 
 import numpy as np
 import torch
 from PIL import Image, ImageOps, ImageSequence, ExifTags, TiffTags
+
+log = logging.getLogger("sharp")
 
 try:
     import folder_paths
@@ -73,16 +76,16 @@ def extract_focal_length_mm(img_pil: Image.Image, default_mm: float = 30.0) -> f
         f_35mm = img_exif.get("FocalLength", None)
 
         if f_35mm is None:
-            print(f"[LoadImageWithExif] No focal length in EXIF - using default {default_mm}mm")
+            log.info(f"No focal length in EXIF - using default {default_mm}mm")
             return default_mm
 
         # If focal length is very small, it's probably not for 35mm equivalent
         if f_35mm < 10.0:
-            print(f"[LoadImageWithExif] Found focal length {f_35mm}mm < 10mm, assuming not 35mm equivalent")
+            log.info(f"Found focal length {f_35mm}mm < 10mm, assuming not 35mm equivalent")
             # This is a crude approximation (assumes typical smartphone sensor crop factor)
             f_35mm *= 8.4
 
-    print(f"[LoadImageWithExif] Extracted focal length: {f_35mm}mm (35mm equivalent)")
+    log.info(f"Extracted focal length: {f_35mm}mm (35mm equivalent)")
     return float(f_35mm)
 
 
@@ -148,33 +151,27 @@ class LoadImageWithExif:
 
             if i.mode == 'I':
                 i = i.point(lambda x: x * (1 / 255))
-            
-            # Check if image has alpha
-            has_alpha = 'A' in i.getbands() or (i.mode == 'P' and 'transparency' in i.info)
-            
-            if has_alpha:
-                image_converted = i.convert("RGBA")
-            else:
-                image_converted = i.convert("RGB")
+            image_rgb = i.convert("RGB")
 
             if len(output_images) == 0:
-                w = image_converted.size[0]
-                h = image_converted.size[1]
+                w = image_rgb.size[0]
+                h = image_rgb.size[1]
 
             # Skip frames with different sizes
-            if image_converted.size[0] != w or image_converted.size[1] != h:
+            if image_rgb.size[0] != w or image_rgb.size[1] != h:
                 continue
 
             # Convert to tensor
-            image_np = np.array(image_converted).astype(np.float32) / 255.0
+            image_np = np.array(image_rgb).astype(np.float32) / 255.0
             image_tensor = torch.from_numpy(image_np)[None,]
 
             # Handle alpha/mask
-            if has_alpha:
-                # Extract alpha channel for mask output (inverted as per ComfyUI standard)
-                # Alpha channel is at index 3 in RGBA
-                alpha = np.array(image_converted.split()[-1]).astype(np.float32) / 255.0
-                mask = 1. - torch.from_numpy(alpha)
+            if 'A' in i.getbands():
+                mask = np.array(i.getchannel('A')).astype(np.float32) / 255.0
+                mask = 1. - torch.from_numpy(mask)
+            elif i.mode == 'P' and 'transparency' in i.info:
+                mask = np.array(i.convert('RGBA').getchannel('A')).astype(np.float32) / 255.0
+                mask = 1. - torch.from_numpy(mask)
             else:
                 mask = torch.zeros((64, 64), dtype=torch.float32, device="cpu")
 
