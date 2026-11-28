@@ -34,7 +34,7 @@ except ImportError:
     OUTPUT_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "output")
 
 from .utils.image import comfy_to_numpy_rgb, convert_focallength
-from .sharp.gaussians import apply_transform
+from .sharp.gaussians import rotate_gaussians
 
 
 # File format constants
@@ -195,19 +195,17 @@ class SharpPredictAnimated:
         from .sharp.gaussians import save_ply, save_ply_compressed, unproject_gaussians, Gaussians3D
 
         # Build orientation fix matrix once: OpenCV (Y-down, Z-forward) -> viewer (Y-up, Z-back)
-        orientation_transform = None
-        if fix_orientation:
-            orientation_transform = torch.tensor(
-                [[1, 0, 0, 0], [0, -1, 0, 0], [0, 0, -1, 0]],
-                dtype=torch.float32
-            )
-
         # model is a ModelPatcher from LoadSharpModel
         dtype = model.model.dtype if hasattr(model.model, 'dtype') else torch.float32
         memory_required = (1536 * 1536 * 6) * comfy.model_management.dtype_size(dtype)
         comfy.model_management.load_models_gpu([model], memory_required=memory_required)
         predictor = model.model
         device = model.load_device
+        orientation_rotation = None
+        if fix_orientation:
+            orientation_rotation = torch.diag(
+                torch.tensor([1., -1., -1.], device=device, dtype=torch.float32)
+            )
         internal_shape = (1536, 1536)
 
         # Handle batch dimension
@@ -399,10 +397,8 @@ class SharpPredictAnimated:
                         preserve_slots=stable_grid,
                     )
 
-                if orientation_transform is not None:
-                    gaussians = apply_transform(
-                        gaussians, orientation_transform.to(device)
-                    )
+                if orientation_rotation is not None:
+                    gaussians = rotate_gaussians(gaussians, orientation_rotation)
 
                 num_gaussians = gaussians.mean_vectors.shape[1]
                 processed_frames.append((record, gaussians, num_gaussians))

@@ -21,7 +21,7 @@ except ImportError:
     OUTPUT_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "output")
 
 from .utils.image import comfy_to_numpy_rgb, convert_focallength
-from .sharp.gaussians import save_ply, save_ply_compressed, apply_transform
+from .sharp.gaussians import rotate_gaussians, save_ply, save_ply_compressed
 
 
 # Global cache for encoded features (single image only)
@@ -308,9 +308,7 @@ class SharpPredict:
                     c, s = math.cos(rad), math.sin(rad)
                     tilt_rot = torch.tensor([[1, 0, 0], [0, c, -s], [0, s, c]], dtype=torch.float32, device=device)
                     rot = tilt_rot @ rot
-                # Build 3x4 affine (no translation)
-                transform = torch.cat([rot, torch.zeros(3, 1, dtype=torch.float32, device=device)], dim=1)
-                gaussians = apply_transform(gaussians, transform)
+                gaussians = rotate_gaussians(gaussians, rot)
 
                 # Transforming the content is an active world-space operation, but
                 # the capture camera also changes its *local basis* from OpenCV

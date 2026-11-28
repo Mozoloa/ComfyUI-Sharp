@@ -17,6 +17,7 @@ from plyfile import PlyData
 
 from . import color_space as cs_utils
 from . import linalg
+from .covariance_kernel import solve as solve_covariances
 
 LOGGER = logging.getLogger(__name__)
 
@@ -151,6 +152,24 @@ def apply_transform(gaussians: Gaussians3D, transform: torch.Tensor) -> Gaussian
     )
 
 
+def rotate_gaussians(gaussians: Gaussians3D, rotation: torch.Tensor) -> Gaussians3D:
+    """Apply a rigid rotation to the centers and principal axes."""
+    quaternions = gaussians.quaternions
+    rotation_quaternion = linalg.quaternions_from_rotation_matrices(rotation).to(quaternions)
+    real, axis = rotation_quaternion[:1], rotation_quaternion[1:]
+    splat_real, splat_axis = quaternions[..., :1], quaternions[..., 1:]
+    rotated_real = real * splat_real - (axis * splat_axis).sum(dim=-1, keepdim=True)
+    rotated_axis = (
+        real * splat_axis
+        + axis * splat_real
+        + torch.linalg.cross(axis.expand_as(splat_axis), splat_axis)
+    )
+    return gaussians._replace(
+        mean_vectors=gaussians.mean_vectors @ rotation.to(gaussians.mean_vectors).T,
+        quaternions=torch.cat((rotated_real, rotated_axis), dim=-1),
+    )
+
+
 def decompose_covariance_matrices(
     covariance_matrices: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -174,7 +193,7 @@ def decompose_covariance_matrices(
     else:
         covariance_matrices = covariance_matrices.detach().float()
 
-    rotations, singular_values_2, _ = torch.linalg.svd(covariance_matrices)
+    rotations, singular_values_2 = solve_covariances(covariance_matrices)
 
     # Vectorized reflection fix — ensure proper rotations (det > 0)
     dets = torch.linalg.det(rotations)
