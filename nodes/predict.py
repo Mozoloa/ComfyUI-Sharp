@@ -463,8 +463,16 @@ class SharpPredict:
         disparity_factor = torch.tensor([f_px / width]).float().to(device)
 
         decode_start = time.time()
+        depth = None
+        if visible_depth is not None:
+            depth = F.interpolate(
+                visible_depth.to(device=device, dtype=torch.float32),
+                size=monodepth_output.disparity.shape[-2:],
+                mode="bilinear",
+                align_corners=True,
+            )
         gaussians_ndc = predictor.decode(
-            monodepth_output, image_resized_pt, disparity_factor, visible_depth=visible_depth
+            monodepth_output, image_resized_pt, disparity_factor, depth=depth
         )
         log.info(f"Decode time: {time.time() - decode_start:.2f}s")
 

@@ -1934,8 +1934,6 @@ class RGBGaussianPredictor(nn.Module):
         image: torch.Tensor,
         disparity_factor: torch.Tensor,
         depth: torch.Tensor | None = None,
-        *,
-        visible_depth: torch.Tensor | None = None,
     ) -> Gaussians3D:
         monodepth_disparity = monodepth_output.disparity
         disparity_factor = disparity_factor[:, None, None, None]
@@ -1944,8 +1942,6 @@ class RGBGaussianPredictor(nn.Module):
         monodepth, _ = self.depth_alignment(
             monodepth, depth, monodepth_output.decoder_features,
         )
-        if visible_depth is not None:
-            monodepth = _replace_visible_depth(monodepth, visible_depth)
 
         init_output = self.init_model(image, monodepth)
         image_features = self.feature_model(
@@ -1991,22 +1987,3 @@ class RGBGaussianPredictor(nn.Module):
     @property
     def output_resolution(self) -> int:
         return self.internal_resolution() // 2
-
-
-def _replace_visible_depth(monodepth: torch.Tensor, visible_depth: torch.Tensor) -> torch.Tensor:
-    """Align an external metric surface, preserving SHARP's rear layer where possible."""
-    guide = F.interpolate(
-        visible_depth.to(monodepth.device, dtype=torch.float32),
-        size=monodepth.shape[-2:], mode="nearest-exact",
-    )
-    front = monodepth[:, :1].float()
-    valid = torch.isfinite(guide) & (guide > 0)
-    anchors = valid & torch.isfinite(front) & (front > 0)
-    ratio = (front[..., ::8, ::8] / guide[..., ::8, ::8])[anchors[..., ::8, ::8]]
-    if not ratio.numel():
-        raise ValueError("The depth estimate contains no valid surface to align")
-    corrected = torch.where(valid, guide * ratio.median(), front)
-    rear = monodepth[:, 1:].float()
-    # If the new surface moves behind old hidden geometry, carry its depth gap forward.
-    rear = torch.where(rear < corrected, corrected + (rear - front).clamp_min(0), rear)
-    return torch.cat((corrected, rear), dim=1).to(monodepth.dtype)
