@@ -100,6 +100,7 @@ class SharpPredict:
                     "step": 0.1,
                     "tooltip": "Focal length in pixels (e.g. from GeoCalib node). Overrides fov_degrees and focal_length_mm. 0 = disabled."
                 }),
+                "visible_depth": ("EMS_METRIC_DEPTH",),
                 "fix_orientation": ("BOOLEAN", {
                     "default": True,
                     "tooltip": "Export in NGTY's canonical +Y-up, -Z-forward frame. Keep enabled for NGTY desktop and VR playback."
@@ -143,6 +144,7 @@ class SharpPredict:
         fix_orientation: bool = True,
         tilt_degrees: float = 0.0,
         erp_image: torch.Tensor = None,
+        visible_depth: torch.Tensor | None = None,
     ):
         """Run SHARP inference and save PLY file(s).
 
@@ -174,6 +176,8 @@ class SharpPredict:
                 mask = mask.unsqueeze(0)
 
         batch_size = image.shape[0]
+        if visible_depth is not None and batch_size != 1:
+            raise ValueError("Visible depth guidance requires a single image")
 
         # Validate extrinsics batch size if provided
         has_camera_params = extrinsics is not None and intrinsics is not None
@@ -292,6 +296,7 @@ class SharpPredict:
                 intrinsics=img_intrinsics,
                 mask=single_mask,
                 mask_threshold=mask_threshold,
+                visible_depth=visible_depth,
             )
 
             # Apply orientation fix + tilt correction to gaussian coordinates
@@ -411,6 +416,7 @@ class SharpPredict:
         intrinsics: torch.Tensor = None,
         mask: torch.Tensor = None,
         mask_threshold: float = 0.01,
+        visible_depth: torch.Tensor | None = None,
     ):
         """Predict Gaussians with caching of encoded features."""
         global _encode_cache
@@ -457,7 +463,9 @@ class SharpPredict:
         disparity_factor = torch.tensor([f_px / width]).float().to(device)
 
         decode_start = time.time()
-        gaussians_ndc = predictor.decode(monodepth_output, image_resized_pt, disparity_factor)
+        gaussians_ndc = predictor.decode(
+            monodepth_output, image_resized_pt, disparity_factor, visible_depth=visible_depth
+        )
         log.info(f"Decode time: {time.time() - decode_start:.2f}s")
 
         if intrinsics is not None:
