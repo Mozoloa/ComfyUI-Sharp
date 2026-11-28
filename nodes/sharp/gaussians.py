@@ -135,12 +135,17 @@ def apply_transform(gaussians: Gaussians3D, transform: torch.Tensor) -> Gaussian
     transform_offset = transform[..., :3, 3]
 
     mean_vectors = gaussians.mean_vectors @ transform_linear.T + transform_offset
-    covariance_matrices = compose_covariance_matrices(
-        gaussians.quaternions, gaussians.singular_values
+    # Transform the scaled axes, then form their symmetric Gram matrix. The
+    # pointwise operations keep FP32 precision even when another node enables TF32.
+    axes = linalg.rotation_matrices_from_quaternions(gaussians.quaternions.float())
+    axes = axes * gaussians.singular_values.float().unsqueeze(-2)
+    x, y, z = transform_linear.float().unbind(-1)
+    transformed_axes = (
+        x[..., :, None] * axes[..., 0:1, :]
+        + y[..., :, None] * axes[..., 1:2, :]
+        + z[..., :, None] * axes[..., 2:3, :]
     )
-    covariance_matrices = (
-        transform_linear @ covariance_matrices @ transform_linear.transpose(-1, -2)
-    )
+    covariance_matrices = covariance_from_axes(transformed_axes)
     quaternions, singular_values = decompose_covariance_matrices(covariance_matrices)
 
     return Gaussians3D(
@@ -219,10 +224,17 @@ def compose_covariance_matrices(
     Returns:
         The 3x3 covariances matrices.
     """
-    device = quaternions.device
-    rotations = linalg.rotation_matrices_from_quaternions(quaternions)
-    diagonal_matrix = torch.eye(3, device=device) * singular_values[..., :, None]
-    return rotations @ diagonal_matrix.square() @ rotations.transpose(-1, -2)
+    axes = linalg.rotation_matrices_from_quaternions(quaternions.float())
+    return covariance_from_axes(axes * singular_values.float().unsqueeze(-2))
+
+
+def covariance_from_axes(axes: torch.Tensor) -> torch.Tensor:
+    x, y, z = axes.unbind(-1)
+    return (
+        x[..., :, None] * x[..., None, :]
+        + y[..., :, None] * y[..., None, :]
+        + z[..., :, None] * z[..., None, :]
+    )
 
 
 def convert_spherical_harmonics_to_rgb(sh0: torch.Tensor) -> torch.Tensor:
@@ -486,29 +498,26 @@ def save_ply(
     return None, metadata
 
 
-def compress_gaussians_to_ply_bytes(
-    gaussians: Gaussians3D,
-    stable_grid_shape: tuple[int, int] | None = None,
-    spatial_metadata: tuple[float, tuple[int, int]] | None = None,
-) -> tuple[bytes, int]:
-    """Compress Gaussians to PLY bytes (SuperSplat format).
-    
-    This is the core compression function used by both save_ply_compressed 
-    and the animated node's in-memory compression.
-    
-    Returns:
-        tuple: (ply_bytes, num_splats) - The compressed PLY data and splat count.
-    """
-    import io
-    SH_C0 = 0.28209479177387814
-
-    # 1. Prepare Data
+def prepare_compressed_ply(gaussians: Gaussians3D) -> tuple[np.ndarray, ...]:
+    """Prepare the CPU arrays used by the SuperSplat packer."""
     xyz = gaussians.mean_vectors.flatten(0, 1).detach().cpu().numpy().astype(np.float32)
     scales = torch.log(gaussians.singular_values).flatten(0, 1).detach().cpu().numpy().astype(np.float32)
     rot = gaussians.quaternions.flatten(0, 1).detach().cpu().numpy().astype(np.float32)
     colors_srgb = cs_utils.linearRGB2sRGB(gaussians.colors.flatten(0, 1))
     colors_sh = convert_rgb_to_spherical_harmonics(colors_srgb).detach().cpu().numpy().astype(np.float32)
     opacities_sigmoid = gaussians.opacities.flatten(0, 1).detach().cpu().numpy().astype(np.float32)
+    return xyz, scales, rot, colors_sh, opacities_sigmoid
+
+
+def pack_compressed_ply(
+    arrays: tuple[np.ndarray, ...],
+    stable_grid_shape: tuple[int, int] | None = None,
+    spatial_metadata: tuple[float, tuple[int, int]] | None = None,
+) -> tuple[bytes, int]:
+    """Pack prepared arrays into SuperSplat PLY bytes."""
+    import io
+    SH_C0 = 0.28209479177387814
+    xyz, scales, rot, colors_sh, opacities_sigmoid = arrays
 
     # Compressed PLY stores alpha as UNORM8 and NextPlayer clips packed alpha
     # bytes 0 and 1 (alpha <= 1/255). Decide from the exact integer produced by
@@ -712,6 +721,14 @@ def compress_gaussians_to_ply_bytes(
     buf.write(chunk_data.tobytes())
     buf.write(vertex_data.tobytes())
     return buf.getvalue(), num_splats
+
+
+def compress_gaussians_to_ply_bytes(
+    gaussians: Gaussians3D,
+    stable_grid_shape: tuple[int, int] | None = None,
+    spatial_metadata: tuple[float, tuple[int, int]] | None = None,
+) -> tuple[bytes, int]:
+    return pack_compressed_ply(prepare_compressed_ply(gaussians), stable_grid_shape, spatial_metadata)
 
 
 def save_ply_compressed(

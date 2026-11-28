@@ -8,6 +8,7 @@ import sys
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -34,7 +35,7 @@ except ImportError:
     OUTPUT_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "output")
 
 from .utils.image import comfy_to_numpy_rgb, convert_focallength
-from .sharp.gaussians import rotate_gaussians
+from .sharp.gaussians import pack_compressed_ply, prepare_compressed_ply, rotate_gaussians
 
 
 # File format constants
@@ -250,6 +251,8 @@ class SharpPredictAnimated:
             "gaussian_decode": 0.0,
             "unproject": 0.0,
             "serialize": 0.0,
+            "serialize_prepare": 0.0,
+            "serialize_wait": 0.0,
         }
 
         inference_start = time.time()
@@ -257,206 +260,204 @@ class SharpPredictAnimated:
         frame_index = 0
         output_height = None
         output_width = None
+        stable_grid_shape = (predictor.output_resolution,) * 2 if stable_grid else None
+        pending = []
+        packing_started = 0.0
 
-        while frame_index < batch_size:
-            chunk_count = min(effective_micro_batch, batch_size - frame_index)
-            chunk_start = time.perf_counter()
-            frame_records = []
+        def pack_frame(arrays):
+            data, _ = pack_compressed_ply(arrays, stable_grid_shape)
+            return data, time.perf_counter()
 
-            for i in range(frame_index, frame_index + chunk_count):
-                # Extract one source frame for camera/mask bookkeeping. GPU
-                # inference below stacks these records into one micro-batch.
-                single_image = images[i:i + 1]
-                single_mask = None
-                if single_image.shape[-1] == 4:
-                    extracted_alpha = single_image[..., 3]
-                    if mask is None:
-                        single_mask = extracted_alpha[0]
-                    single_image = single_image[..., :3]
+        def store_frame(index, num_gaussians, data):
+            frame_data_list.append(data)
+            log(f"Frame {index + 1}/{batch_size} - {num_gaussians:,} splats")
 
-                if mask is not None:
-                    mask_idx = i if i < mask.shape[0] else mask.shape[0] - 1
-                    single_mask = mask[mask_idx]
+        def collect_batch():
+            if not pending:
+                return
+            wait_start = time.perf_counter()
+            packed_frames = [(index, count, *future.result()) for index, count, future in pending]
+            stage_totals["serialize_wait"] += time.perf_counter() - wait_start
+            stage_totals["serialize"] += max(finished for _, _, _, finished in packed_frames) - packing_started
+            for index, count, data, _ in packed_frames:
+                store_frame(index, count, data)
+            pending.clear()
 
-                image_np = comfy_to_numpy_rgb(single_image)
-                height, width = image_np.shape[:2]
-                if output_height is None:
-                    output_height, output_width = height, width
-                elif (height, width) != (output_height, output_width):
-                    raise ValueError(
-                        "Animated SHARP micro-batches require every frame to have "
-                        f"the same size; frame 1 is {output_width}x{output_height}, "
-                        f"frame {i + 1} is {width}x{height}."
-                    )
+        with (ThreadPoolExecutor(max_workers=2) if compress else nullcontext()) as packers:
+            while frame_index < batch_size:
+                chunk_count = min(effective_micro_batch, batch_size - frame_index)
+                frame_records = []
 
-                if focal_length_px > 0:
-                    f_px = focal_length_px
-                    if i == 0:
-                        log(f"Using focal_length_px directly: {f_px:.1f}px")
-                elif fov_degrees > 0:
-                    import math
-                    f_px = width / (2.0 * math.tan(math.radians(fov_degrees / 2.0)))
-                    if i == 0:
-                        log(f"Horizontal FOV {fov_degrees:.1f}° -> {f_px:.1f}px")
-                elif focal_length_mm > 0:
-                    f_px = convert_focallength(width, height, focal_length_mm)
-                else:
-                    f_px = convert_focallength(width, height, 30.0)
+                for i in range(frame_index, frame_index + chunk_count):
+                    # Extract one source frame for camera/mask bookkeeping. GPU
+                    # inference below stacks these records into one micro-batch.
+                    single_image = images[i:i + 1]
+                    single_mask = None
+                    if single_image.shape[-1] == 4:
+                        extracted_alpha = single_image[..., 3]
+                        if mask is None:
+                            single_mask = extracted_alpha[0]
+                        single_image = single_image[..., :3]
 
-                if lock_camera and locked_f_px is not None:
-                    f_px = locked_f_px
-                if i == 0:
-                    log(f"Frame size: {width}x{height}, focal: {f_px:.1f}px")
-                    locked_f_px = f_px
+                    if mask is not None:
+                        mask_idx = i if i < mask.shape[0] else mask.shape[0] - 1
+                        single_mask = mask[mask_idx]
 
-                frame_records.append({
-                    "index": i,
-                    "image": image_np,
-                    "mask": single_mask,
-                    "height": height,
-                    "width": width,
-                    "f_px": f_px,
-                })
+                    image_np = comfy_to_numpy_rgb(single_image)
+                    height, width = image_np.shape[:2]
+                    if output_height is None:
+                        output_height, output_width = height, width
+                    elif (height, width) != (output_height, output_width):
+                        raise ValueError(
+                            "Animated SHARP micro-batches require every frame to have "
+                            f"the same size; frame 1 is {output_width}x{output_height}, "
+                            f"frame {i + 1} is {width}x{height}."
+                        )
 
-            try:
-                (
-                    chunk_results,
-                    geometry_state,
-                    depth_state,
-                    chunk_stage_times,
-                ) = self._predict_chunk(
-                    predictor,
-                    frame_records,
-                    device,
-                    internal_shape,
-                    temporal_geometry=temporal_geometry,
-                    geometry_ema_alpha=geometry_ema_alpha,
-                    geometry_state=geometry_state,
-                    temporal_depth=temporal_depth,
-                    depth_ema_alpha=depth_ema_alpha,
-                    depth_state=depth_state,
-                    profile_stages=profile_stages,
-                )
-            except RuntimeError as exc:
-                is_oom = "out of memory" in str(exc).lower()
-                if not is_oom or chunk_count <= 1:
-                    raise
-                reduced = max(1, chunk_count // 2)
-                log(
-                    f"Micro-batch {chunk_count} exceeded available GPU memory; "
-                    f"retrying from frame {frame_index + 1} with {reduced}."
-                )
-                effective_micro_batch = reduced
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
-                continue
-
-            for name, value in chunk_stage_times.items():
-                stage_totals[name] += value
-
-            chunk_inference_time = time.perf_counter() - chunk_start
-            processed_frames = []
-            for record, result in zip(frame_records, chunk_results):
-                i = record["index"]
-                gaussians, intrinsics, temporal_diagnostic = result
-                temporal_diagnostics.append(temporal_diagnostic)
-
-                if lock_camera and locked_intrinsics is not None:
-                    intrinsics = locked_intrinsics
-                elif i == 0:
-                    locked_intrinsics = intrinsics
-
-                if stabilize_depth:
-                    z_values = gaussians.mean_vectors[0, :, 2]
-                    valid_z = z_values[z_values > 0]
-                    median_z = valid_z.median().item() if len(valid_z) > 0 else 1.0
-
-                    if i == 0:
-                        reference_median_depth = median_z
-                        depth_scales.append(1.0)
+                    if focal_length_px > 0:
+                        f_px = focal_length_px
+                        if i == 0:
+                            log(f"Using focal_length_px directly: {f_px:.1f}px")
+                    elif fov_degrees > 0:
+                        import math
+                        f_px = width / (2.0 * math.tan(math.radians(fov_degrees / 2.0)))
+                        if i == 0:
+                            log(f"Horizontal FOV {fov_degrees:.1f}° -> {f_px:.1f}px")
+                    elif focal_length_mm > 0:
+                        f_px = convert_focallength(width, height, focal_length_mm)
                     else:
-                        scale = reference_median_depth / median_z if median_z > 0 else 1.0
-                        scale = max(0.5, min(2.0, scale))
-                        depth_scales.append(scale)
-                        if abs(scale - 1.0) > 0.001:
-                            gaussians = Gaussians3D(
-                                mean_vectors=gaussians.mean_vectors * scale,
-                                singular_values=gaussians.singular_values * scale,
-                                quaternions=gaussians.quaternions,
-                                colors=gaussians.colors,
-                                opacities=gaussians.opacities,
-                            )
+                        f_px = convert_focallength(width, height, 30.0)
 
-                if record["mask"] is not None:
-                    gaussians = self._apply_mask(
-                        gaussians,
-                        record["mask"],
-                        predictor.output_resolution,
+                    if lock_camera and locked_f_px is not None:
+                        f_px = locked_f_px
+                    if i == 0:
+                        log(f"Frame size: {width}x{height}, focal: {f_px:.1f}px")
+                        locked_f_px = f_px
+
+                    frame_records.append({
+                        "index": i,
+                        "image": image_np,
+                        "mask": single_mask,
+                        "height": height,
+                        "width": width,
+                        "f_px": f_px,
+                    })
+
+                try:
+                    (
+                        chunk_results,
+                        geometry_state,
+                        depth_state,
+                        chunk_stage_times,
+                    ) = self._predict_chunk(
+                        predictor,
+                        frame_records,
                         device,
-                        mask_threshold,
-                        preserve_slots=stable_grid,
+                        internal_shape,
+                        temporal_geometry=temporal_geometry,
+                        geometry_ema_alpha=geometry_ema_alpha,
+                        geometry_state=geometry_state,
+                        temporal_depth=temporal_depth,
+                        depth_ema_alpha=depth_ema_alpha,
+                        depth_state=depth_state,
+                        profile_stages=profile_stages,
                     )
+                except RuntimeError as exc:
+                    is_oom = "out of memory" in str(exc).lower()
+                    if not is_oom or chunk_count <= 1:
+                        raise
+                    reduced = max(1, chunk_count // 2)
+                    log(
+                        f"Micro-batch {chunk_count} exceeded available GPU memory; "
+                        f"retrying from frame {frame_index + 1} with {reduced}."
+                    )
+                    effective_micro_batch = reduced
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    continue
 
-                if orientation_rotation is not None:
-                    gaussians = rotate_gaussians(gaussians, orientation_rotation)
+                for name, value in chunk_stage_times.items():
+                    stage_totals[name] += value
 
-                num_gaussians = gaussians.mean_vectors.shape[1]
-                processed_frames.append((record, gaussians, num_gaussians))
+                processed_frames = []
+                for record, result in zip(frame_records, chunk_results):
+                    i = record["index"]
+                    gaussians, intrinsics, temporal_diagnostic = result
+                    temporal_diagnostics.append(temporal_diagnostic)
 
-            def _serialize_frame(item):
-                record, gaussians, _ = item
-                return self._gaussians_to_ply_bytes(
-                    gaussians,
-                    record["f_px"],
-                    (record["height"], record["width"]),
-                    compress,
-                    stable_grid_shape=(
-                        predictor.output_resolution,
-                        predictor.output_resolution,
-                    ) if stable_grid else None,
-                )
+                    if lock_camera and locked_intrinsics is not None:
+                        intrinsics = locked_intrinsics
+                    elif i == 0:
+                        locked_intrinsics = intrinsics
 
-            serialize_start = time.perf_counter()
-            if len(processed_frames) > 1 and compress:
-                # Compression is mostly NumPy sorting/packing, which releases
-                # the GIL.  Two workers overlap that CPU work while preserving
-                # frame order and bounding the extra memory to one micro-batch.
-                with ThreadPoolExecutor(max_workers=min(2, len(processed_frames))) as pool:
-                    serialized_frames = list(pool.map(_serialize_frame, processed_frames))
-            else:
-                serialized_frames = [_serialize_frame(processed_frames[0])]
-            serialize_wall_time = time.perf_counter() - serialize_start
-            stage_totals["serialize"] += serialize_wall_time
-            serialize_time_per_frame = serialize_wall_time / len(processed_frames)
+                    if stabilize_depth:
+                        z_values = gaussians.mean_vectors[0, :, 2]
+                        valid_z = z_values[z_values > 0]
+                        median_z = valid_z.median().item() if len(valid_z) > 0 else 1.0
 
-            for (record, _, num_gaussians), ply_bytes in zip(
-                processed_frames, serialized_frames
-            ):
-                i = record["index"]
-                frame_data_list.append(ply_bytes)
-                approximate_frame_time = (
-                    chunk_inference_time / chunk_count + serialize_time_per_frame
-                )
-                log(
-                    f"Frame {i + 1}/{batch_size} - {num_gaussians:,} splats "
-                    f"({approximate_frame_time:.2f}s, serialize share "
-                    f"{serialize_time_per_frame:.2f}s)"
-                )
+                        if i == 0:
+                            reference_median_depth = median_z
+                            depth_scales.append(1.0)
+                        else:
+                            scale = reference_median_depth / median_z if median_z > 0 else 1.0
+                            scale = max(0.5, min(2.0, scale))
+                            depth_scales.append(scale)
+                            if abs(scale - 1.0) > 0.001:
+                                gaussians = Gaussians3D(
+                                    mean_vectors=gaussians.mean_vectors * scale,
+                                    singular_values=gaussians.singular_values * scale,
+                                    quaternions=gaussians.quaternions,
+                                    colors=gaussians.colors,
+                                    opacities=gaussians.opacities,
+                                )
 
-            frame_index += chunk_count
+                    if record["mask"] is not None:
+                        gaussians = self._apply_mask(
+                            gaussians,
+                            record["mask"],
+                            predictor.output_resolution,
+                            device,
+                            mask_threshold,
+                            preserve_slots=stable_grid,
+                        )
+
+                    if orientation_rotation is not None:
+                        gaussians = rotate_gaussians(gaussians, orientation_rotation)
+
+                    num_gaussians = gaussians.mean_vectors.shape[1]
+                    processed_frames.append((record, gaussians, num_gaussians))
+
+                # The previous CPU batch packs while this batch runs on the GPU.
+                collect_batch()
+                for record, gaussians, num_gaussians in processed_frames:
+                    start = time.perf_counter()
+                    if packers is None:
+                        data = self._gaussians_to_ply_bytes(gaussians)
+                        stage_totals["serialize"] += time.perf_counter() - start
+                        store_frame(record["index"], num_gaussians, data)
+                    else:
+                        arrays = prepare_compressed_ply(gaussians)
+                        stage_totals["serialize_prepare"] += time.perf_counter() - start
+                        if not pending:
+                            packing_started = time.perf_counter()
+                        future = packers.submit(pack_frame, arrays)
+                        pending.append((record["index"], num_gaussians, future))
+
+                frame_index += chunk_count
+            collect_batch()
 
         inference_time = time.time() - inference_start
         log(f"Total inference: {inference_time:.2f}s ({inference_time/batch_size:.2f}s/frame)")
         if profile_stages:
-            measured = sum(stage_totals.values())
             log(
                 "Stage profile: "
                 f"encode={stage_totals['encode']:.2f}s, "
                 f"depth temporal={stage_totals['depth_temporal']:.2f}s, "
                 f"Gaussian decode={stage_totals['gaussian_decode']:.2f}s, "
                 f"unproject={stage_totals['unproject']:.2f}s, "
-                f"serialize={stage_totals['serialize']:.2f}s, "
-                f"measured total={measured:.2f}s"
+                f"pack={stage_totals['serialize']:.2f}s, "
+                f"pack prep={stage_totals['serialize_prepare']:.2f}s, "
+                f"waiting for pack={stage_totals['serialize_wait']:.2f}s"
             )
 
         if stabilize_depth and depth_scales:
@@ -1157,31 +1158,14 @@ class SharpPredictAnimated:
             opacities=modulated_opacities[keep_indices].unsqueeze(0),
         )
 
-    def _gaussians_to_ply_bytes(
-        self,
-        gaussians,
-        f_px: float,
-        image_shape: tuple,
-        compress: bool = False,
-        stable_grid_shape: tuple[int, int] | None = None,
-    ) -> bytes:
-        """Serialize Gaussians to PLY format in memory."""
+    def _gaussians_to_ply_bytes(self, gaussians) -> bytes:
+        """Serialize Gaussians as uncompressed PLY."""
         from .sharp import color_space as cs_utils
         from plyfile import PlyData, PlyElement
-
-        num_gaussians = gaussians.mean_vectors.shape[1]
-        
-        if compress:
-            return self._gaussians_to_compressed_ply_bytes(
-                gaussians, f_px, image_shape, stable_grid_shape=stable_grid_shape
-            )
-        else:
-            pass  # Uncompressed path
 
         def _inverse_sigmoid(tensor: torch.Tensor) -> torch.Tensor:
             return torch.log(tensor / (1.0 - tensor))
 
-        height, width = image_shape
 
         xyz = gaussians.mean_vectors.flatten(0, 1).cpu().numpy()
         scale_logits = torch.log(gaussians.singular_values).flatten(0, 1).cpu().numpy()
@@ -1216,23 +1200,6 @@ class SharpPredictAnimated:
         buffer = io.BytesIO()
         ply_data.write(buffer)
         return buffer.getvalue()
-
-    def _gaussians_to_compressed_ply_bytes(
-        self,
-        gaussians,
-        f_px: float,
-        image_shape: tuple,
-        stable_grid_shape: tuple[int, int] | None = None,
-    ) -> bytes:
-        """Serialize Gaussians to compressed PLY format (SuperSplat) in memory.
-        
-        Uses the shared compress_gaussians_to_ply_bytes function from gaussians.py.
-        """
-        from .sharp.gaussians import compress_gaussians_to_ply_bytes
-        ply_bytes, _ = compress_gaussians_to_ply_bytes(
-            gaussians, stable_grid_shape=stable_grid_shape
-        )
-        return ply_bytes
 
     def _save_splatseq(
         self,

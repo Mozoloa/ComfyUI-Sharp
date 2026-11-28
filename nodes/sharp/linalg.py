@@ -19,22 +19,16 @@ def rotation_matrices_from_quaternions(quaternions: torch.Tensor) -> torch.Tenso
     Returns:
         The rotations matrices corresponding to the (normalized) quaternions.
     """
-    device = quaternions.device
-    shape = quaternions.shape[:-1]
-
     quaternions = quaternions / torch.linalg.norm(quaternions, dim=-1, keepdim=True)
-    real_part = quaternions[..., 0]
-    vector_part = quaternions[..., 1:]
-
-    vector_cross = get_cross_product_matrix(vector_part)
-    real_part = real_part[..., None, None]
-
-    matrix_outer = vector_part[..., :, None] * vector_part[..., None, :]
-    matrix_diag = real_part.square() * eyes(3, shape=shape, device=device)
-    matrix_cross_1 = 2 * real_part * vector_cross
-    matrix_cross_2 = vector_cross @ vector_cross
-
-    return matrix_outer + matrix_diag + matrix_cross_1 + matrix_cross_2
+    w, x, y, z = quaternions.unbind(-1)
+    xx, yy, zz = x.square(), y.square(), z.square()
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    return torch.stack((
+        1 - 2 * (yy + zz), 2 * (xy - wz), 2 * (xz + wy),
+        2 * (xy + wz), 1 - 2 * (xx + zz), 2 * (yz - wx),
+        2 * (xz - wy), 2 * (yz + wx), 1 - 2 * (xx + yy),
+    ), dim=-1).unflatten(-1, (3, 3))
 
 
 def quaternions_from_rotation_matrices(matrices: torch.Tensor) -> torch.Tensor:
@@ -95,25 +89,6 @@ def quaternions_from_rotation_matrices(matrices: torch.Tensor) -> torch.Tensor:
         q[m4, 3] = 0.25 * s
 
     return q.reshape(batch_shape + (4,))
-
-
-def get_cross_product_matrix(vectors: torch.Tensor) -> torch.Tensor:
-    """Generate cross product matrix for vector exterior product."""
-    if not vectors.shape[-1] == 3:
-        raise ValueError("Only 3-dimensional vectors are supported")
-    device = vectors.device
-    shape = vectors.shape[:-1]
-    unit_basis = eyes(3, shape=shape, device=device)
-    # We compute the matrix by multiplying each column of unit_basis with the
-    # corresponding vector.
-    return torch.cross(vectors[..., :, None], unit_basis, dim=-2)
-
-
-def eyes(
-    dim: int, shape: tuple[int, ...], device: torch.device | str | None = None
-) -> torch.Tensor:
-    """Create batch of identity matrices."""
-    return torch.eye(dim, device=device).broadcast_to(shape + (dim, dim)).clone()
 
 
 def quaternion_product(q1, q2):
