@@ -357,6 +357,8 @@ class SharpPredict:
                 metadata = save_ply_compressed(gaussians, Path(ply_path_out), f_px, (height, width))
             else:
                 _, metadata = save_ply(gaussians, f_px, (height, width), Path(ply_path_out))
+            if not metadata:
+                raise ValueError("SHARP produced no exportable splats")
 
             # Save thumbnail
             if save_thumbnail:
@@ -465,12 +467,15 @@ class SharpPredict:
         decode_start = time.time()
         depth = None
         if visible_depth is not None:
+            depth = visible_depth.to(device=device, dtype=torch.float32)
+            # Depth Pro represents sky as infinite depth, which is zero inverse depth.
+            inverse_depth = torch.where(depth > 0, depth.clamp_min(1e-4).reciprocal(), torch.nan)
             depth = F.interpolate(
-                visible_depth.to(device=device, dtype=torch.float32),
+                inverse_depth,
                 size=monodepth_output.disparity.shape[-2:],
                 mode="bilinear",
                 align_corners=True,
-            )
+            ).reciprocal()
         gaussians_ndc = predictor.decode(
             monodepth_output, image_resized_pt, disparity_factor, depth=depth
         )

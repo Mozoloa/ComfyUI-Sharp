@@ -1891,8 +1891,10 @@ class DepthAlignment(nn.Module):
         depth_decoder_features: torch.Tensor | None = None,
     ):
         if depth is not None and self.scale_map_estimator is not None:
+            visible = monodepth[:, 0:1]
+            depth = torch.where(depth > 0, depth, visible)
             depth_alignment_map = self.scale_map_estimator(
-                monodepth[:, 0:1], depth, depth_decoder_features
+                visible, depth, depth_decoder_features
             )
             monodepth = depth_alignment_map * monodepth
         else:
