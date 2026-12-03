@@ -16,6 +16,8 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
+from .predict import resize_visible_depth
+
 try:
     from tqdm import tqdm
     HAS_TQDM = True
@@ -152,6 +154,7 @@ class SharpPredictAnimated:
                     "step": 1,
                     "tooltip": "Frames processed together by SHARP. Automatically falls back to a smaller batch on GPU out-of-memory."
                 }),
+                "visible_depth": ("EMS_METRIC_DEPTH",),
                 "profile_stages": ("BOOLEAN", {
                     "default": False,
                     "tooltip": "Measure SHARP encode/decode/unprojection and CPU serialization time. Adds one GPU synchronization per micro-batch."
@@ -190,6 +193,7 @@ class SharpPredictAnimated:
         depth_ema_alpha: float = 0.10,
         micro_batch_size: int = 2,
         profile_stages: bool = False,
+        visible_depth: torch.Tensor | None = None,
     ):
         """Process video frames and create animated splat sequence."""
         import comfy.model_management
@@ -218,6 +222,8 @@ class SharpPredictAnimated:
                 mask = mask.unsqueeze(0)
 
         batch_size = images.shape[0]
+        if visible_depth is not None and visible_depth.shape != (batch_size, 1, *images.shape[1:3]):
+            raise ValueError("Depth guidance must contain one map per source frame at its original size")
         stable_grid = temporal_layout == "stable_grid"
         log(f"Processing {batch_size} frames at {fps} fps, compress={compress}, "
             f"stabilize_depth={stabilize_depth}, temporal_layout={temporal_layout}, "
@@ -361,6 +367,7 @@ class SharpPredictAnimated:
                         depth_ema_alpha=depth_ema_alpha,
                         depth_state=depth_state,
                         profile_stages=profile_stages,
+                        visible_depth=visible_depth[frame_index:frame_index + chunk_count] if visible_depth is not None else None,
                     )
                 except RuntimeError as exc:
                     is_oom = "out of memory" in str(exc).lower()
@@ -615,6 +622,7 @@ class SharpPredictAnimated:
         depth_ema_alpha: float = 0.10,
         depth_state=None,
         profile_stages: bool = False,
+        visible_depth: torch.Tensor | None = None,
     ):
         """Run the expensive SHARP stages as a micro-batch.
 
@@ -743,6 +751,10 @@ class SharpPredictAnimated:
         _stage_end("depth_temporal")
 
         _stage_start("gaussian_decode")
+        if visible_depth is not None:
+            visible_depth = resize_visible_depth(
+                visible_depth.to(device, torch.float32), monodepth_batch.disparity.shape[-2:]
+            )
         gaussian_batches = []
         with torch.autocast(
             device_type="cuda",
@@ -762,6 +774,7 @@ class SharpPredictAnimated:
                         disparity_factors[index:index + 1],
                         geometry_state,
                         geometry_ema_alpha,
+                        depth=visible_depth[index:index + 1] if visible_depth is not None else None,
                     )
                     gaussian_batches.append(gaussians_ndc)
                     diagnostics[index].update(geometry_diagnostic)
@@ -771,6 +784,7 @@ class SharpPredictAnimated:
                     monodepth_batch,
                     image_resized_pt,
                     disparity_factors,
+                    depth=visible_depth,
                 )
                 for index in range(len(frame_records)):
                     gaussian_batches.append(
@@ -1038,6 +1052,7 @@ class SharpPredictAnimated:
         disparity_factor: torch.Tensor,
         previous_state,
         alpha: float,
+        depth: torch.Tensor | None = None,
     ):
         """Decode one frame while stabilizing only SHARP's geometry features.
 
@@ -1052,7 +1067,7 @@ class SharpPredictAnimated:
             min=1e-4, max=1e4
         )
         monodepth, _ = predictor.depth_alignment(
-            monodepth, None, monodepth_output.decoder_features
+            monodepth, depth, monodepth_output.decoder_features
         )
 
         init_output = predictor.init_model(image, monodepth)

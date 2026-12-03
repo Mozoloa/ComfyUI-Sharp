@@ -38,6 +38,12 @@ def _compute_image_hash(image_np: np.ndarray) -> str:
     return hashlib.sha256(image_np.tobytes()).hexdigest()[:16]
 
 
+def resize_visible_depth(depth: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+    # Depth Pro represents sky as infinite depth, which is zero inverse depth.
+    inverse = torch.where(depth > 0, depth.clamp_min(1e-4).reciprocal(), torch.nan)
+    return F.interpolate(inverse, size=size, mode="bilinear", align_corners=True).reciprocal()
+
+
 class SharpPredict:
     """Run SHARP inference to generate 3D Gaussians from a single image or batch."""
 
@@ -468,14 +474,7 @@ class SharpPredict:
         depth = None
         if visible_depth is not None:
             depth = visible_depth.to(device=device, dtype=torch.float32)
-            # Depth Pro represents sky as infinite depth, which is zero inverse depth.
-            inverse_depth = torch.where(depth > 0, depth.clamp_min(1e-4).reciprocal(), torch.nan)
-            depth = F.interpolate(
-                inverse_depth,
-                size=monodepth_output.disparity.shape[-2:],
-                mode="bilinear",
-                align_corners=True,
-            ).reciprocal()
+            depth = resize_visible_depth(depth, monodepth_output.disparity.shape[-2:])
         gaussians_ndc = predictor.decode(
             monodepth_output, image_resized_pt, disparity_factor, depth=depth
         )
