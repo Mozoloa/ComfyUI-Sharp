@@ -103,6 +103,7 @@ class SharpPredictAnimated:
                     "default": True,
                     "tooltip": "Use compressed PLY format (16x smaller, lossy)."
                 }),
+                "lean32": ("BOOLEAN", {"default": False}),
                 "mask_threshold": ("FLOAT", {
                     "default": 0.01,
                     "min": 0.0,
@@ -194,6 +195,7 @@ class SharpPredictAnimated:
         micro_batch_size: int = 2,
         profile_stages: bool = False,
         visible_depth: torch.Tensor | None = None,
+        lean32: bool = False,
     ):
         """Process video frames and create animated splat sequence."""
         import comfy.model_management
@@ -225,6 +227,8 @@ class SharpPredictAnimated:
         if visible_depth is not None and visible_depth.shape != (batch_size, 1, *images.shape[1:3]):
             raise ValueError("Depth guidance must contain one map per source frame at its original size")
         stable_grid = temporal_layout == "stable_grid"
+        if lean32 and (stable_grid or not compress):
+            raise ValueError("Lean needs compressed independent frames")
         log(f"Processing {batch_size} frames at {fps} fps, compress={compress}, "
             f"stabilize_depth={stabilize_depth}, temporal_layout={temporal_layout}, "
             f"temporal_geometry={temporal_geometry}, geometry_ema_alpha={geometry_ema_alpha:.2f}, "
@@ -271,7 +275,11 @@ class SharpPredictAnimated:
         packing_started = 0.0
 
         def pack_frame(arrays):
-            data, _ = pack_compressed_ply(arrays, stable_grid_shape)
+            if lean32:
+                from .sharp.gaussians import pack_lean32
+                data, _ = pack_lean32(arrays)
+            else:
+                data, _ = pack_compressed_ply(arrays, stable_grid_shape)
             return data, time.perf_counter()
 
         def store_frame(index, num_gaussians, data):
@@ -528,6 +536,7 @@ class SharpPredictAnimated:
             height=output_height,
             focal_length_px=locked_f_px,
             compress=compress,
+            lean32=lean32,
             audio_offset_seconds=audio_offset_seconds,
             temporal_layout=temporal_layout,
             temporal_geometry=temporal_geometry,
@@ -1273,6 +1282,7 @@ class SharpPredictAnimated:
         depth_ema_alpha: float = 0.10,
         temporal_diagnostics: list | None = None,
         generation_profile: dict | None = None,
+        lean32: bool = False,
     ):
         """Write the EMS indexed animation container.
 
@@ -1290,7 +1300,11 @@ class SharpPredictAnimated:
         frames = []
         offset = 0
         for frame_bytes in frame_data_list:
-            frames.append({"offset": offset, "length": len(frame_bytes)})
+            info = {"offset": offset, "length": len(frame_bytes)}
+            if lean32:
+                n,h,k = struct.unpack_from("<III", frame_bytes, 4)
+                info["decoded_length"] = h + 72*k + 16*n
+            frames.append(info)
             offset += len(frame_bytes)
 
         frame_count = len(frame_data_list)
@@ -1305,7 +1319,7 @@ class SharpPredictAnimated:
             "height": int(height),
             "focal_length_px": float(focal_length_px),
             "compressed": bool(compress),
-            "frame_encoding": "supersplat-compressed-ply" if compress else "ply",
+            "frame_encoding": "ems-lean32-v1" if lean32 else "supersplat-compressed-ply" if compress else "ply",
             "temporal_layout": temporal_layout,
             "temporal_geometry": temporal_geometry,
             "geometry_ema_alpha": float(geometry_ema_alpha),

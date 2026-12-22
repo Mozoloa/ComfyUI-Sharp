@@ -25,3 +25,6 @@ venv/
 # Output files
 output/
 *.ply
+
+/nodes/sharp/lean32.dll
+/nodes/sharp/lean32.so

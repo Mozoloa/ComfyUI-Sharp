@@ -86,6 +86,7 @@ class SharpPredict:
                     "default": False,
                     "tooltip": "Compress PLY file using SuperSplat format (smaller file size, lossy)."
                 }),
+                "lean32": ("BOOLEAN", {"default": False}),
                 "mask_threshold": ("FLOAT", {
                     "default": 0.01,
                     "min": 0.0,
@@ -151,6 +152,7 @@ class SharpPredict:
         tilt_degrees: float = 0.0,
         erp_image: torch.Tensor = None,
         visible_depth: torch.Tensor | None = None,
+        lean32: bool = False,
     ):
         """Run SHARP inference and save PLY file(s).
 
@@ -360,7 +362,7 @@ class SharpPredict:
 
             # Save PLY and get metadata
             if compress:
-                metadata = save_ply_compressed(gaussians, Path(ply_path_out), f_px, (height, width))
+                metadata = save_ply_compressed(gaussians, Path(ply_path_out), f_px, (height, width), lean32=lean32)
             else:
                 _, metadata = save_ply(gaussians, f_px, (height, width), Path(ply_path_out))
             if not metadata:
