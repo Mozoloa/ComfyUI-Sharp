@@ -62,3 +62,21 @@ def copy_assets():
 
 # Run on import
 copy_assets()
+
+
+def prepare_lean32():
+    """Build the optional native encoder once after installation or source updates."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).parent
+    src = root / "nodes/sharp/lean32.c"
+    lib = src.with_name("lean32.dll" if os.name == "nt" else "liblean32.so")
+    try:
+        if not lib.is_file() or lib.stat().st_mtime < src.stat().st_mtime:
+            subprocess.run([sys.executable, str(root / "build_lean.py")], check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"[SHARP] Lean32 build failed, legacy formats remain available: {error}")
+
+
+prepare_lean32()

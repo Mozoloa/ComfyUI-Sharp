@@ -15,7 +15,7 @@ def arrays_to_body(arrays,threads=4):
     n=len(p)
     if not all(v.dtype==np.float32 and v.flags.c_contiguous and v.shape==(n,k)
                for v,k in zip([p,s,q,c],[3,3,4,3])): raise ValueError("Invalid SHARP layout")
-    if a.dtype!=np.float32 or a.size!=n or n>4200000 or not 1<=threads<=8: raise ValueError("Invalid SHARP size")
+    if a.dtype!=np.float32 or a.size!=n or n>4000000 or not 1<=threads<=8: raise ValueError("Invalid SHARP size")
     ids=np.empty(n,np.uint32)
     codes=np.empty_like(ids)
     data=[v.ctypes.data for v in (p,s,q,c)]
@@ -38,6 +38,8 @@ def encode(arrays,header,static=False):
     n=len(order)
     chunks=(n+255)//256
     h=header(chunks,n)
+    if len(h) % 4 or len(h) > 8192:
+        raise ValueError('Invalid Lean PLY prefix')
     # Worst case for 256 values: 128 bits per value plus 8 group headers.
     dest=ct.create_string_buffer(16+chunks*(32+72+4352)+len(h)+48)
     count=native.compact(b"".join([h,payload]),n,len(h),dest)

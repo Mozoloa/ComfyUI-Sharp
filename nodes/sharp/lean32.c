@@ -138,7 +138,6 @@ static const U bits[F]={11,10,11,2,10,10,10,11,10,11,8,8,8,8};
 static const U shift[F]={21,11,0,30,20,10,0,21,11,0,24,16,8,0};
 static const U word[F]={0,0,0,1,1,1,1,2,2,2,3,3,3,3};
 static inline U width(U d){U n=0;while(d){d>>=1;n++;}return n;}
-static inline U smaller(U a,U b){return a<b?a:b;}
 static inline U limit(double v,U max){return v<1?1:v>=max?max:(U)ceil(v);}
 static void levels(Chunk *c, const float *b){
     float z=fmaxf(.001f,-b[5]);

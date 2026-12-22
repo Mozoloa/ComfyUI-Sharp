@@ -524,7 +524,7 @@ def _packed_header(num_chunks, num_splats, spatial_metadata=None):
         padding_chars = (required_modulo - len("comment \n")) % 4
         header_core += f"comment {'p' * padding_chars}\n"
     header = header_core + header_end
-    
+
     return header.encode("utf-8")
 
 
