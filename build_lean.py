@@ -10,4 +10,4 @@ with tempfile.TemporaryDirectory() as work:
     if os.name == "nt":
         subprocess.run(["cl", "/nologo", "/O2", "/fp:strict", "/LD", src, "/link", "/OUT:" + str(root / "lean32.dll")], cwd=work, check=True)
     else:
-        subprocess.run(["cc", "-std=c11", "-O3", "-ffp-contract=off", "-shared", "-fPIC", "-pthread", src, "-lm", "-o", str(root / "lean32.so")], cwd=work, check=True)
+        subprocess.run(["cc", "-std=c11", "-O3", "-ffp-contract=off", "-shared", "-fPIC", "-pthread", src, "-lm", "-o", str(root / "liblean32.so")], cwd=work, check=True)

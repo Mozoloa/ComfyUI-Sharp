@@ -27,4 +27,4 @@ output/
 *.ply
 
 /nodes/sharp/lean32.dll
-/nodes/sharp/lean32.so
+/nodes/sharp/liblean32.so

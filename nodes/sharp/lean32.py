@@ -4,7 +4,7 @@ import os
 import ctypes as ct
 import numpy as np
 root=Path(__file__).parent
-native=ct.CDLL(str(root/('lean32.dll' if os.name=='nt' else 'lean32.so')))
+native=ct.CDLL(str(root/('lean32.dll' if os.name=='nt' else 'liblean32.so')))
 ptr=ct.c_void_p
 native.morton.argtypes=[ct.c_uint32]+[ptr]*7
 native.emit_all.argtypes=[ct.c_uint32]+[ptr]*8+[ct.c_uint32]
