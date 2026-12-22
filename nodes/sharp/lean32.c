@@ -197,13 +197,13 @@ API U compact(const B *input,U n,U hlen,B *packet){
     U prefix=hlen+h->count*72;
     U offset=sizeof(Header)+sizeof(Chunk)*h->count+prefix;
     memcpy(chunks+h->count,input,prefix);
+    U tail[1024]={0}; // Keep the padded final chunk alive through encode32.
     for(U i=0;i<h->count;i++){
         Chunk *c=chunks+i;
         levels(c,(const float*)(input+hlen)+18*i);
         c->start=offset;
         const U *v=(const U*)(input+prefix)+i*1024;
         if(n-i*256<256){
-            U tail[1024]={0};
             memcpy(tail,v,(n-i*256)*16);
             v=tail;
         }
